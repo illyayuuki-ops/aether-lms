@@ -9,8 +9,8 @@
     "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --if-present run typecheck",
     "test": "pnpm -r --if-present run test",
     "dev:api": "pnpm --dir artifacts/api-server run dev",
-    "dev:web": "pnpm --dir artifacts/library-system run dev",
-    "dev": "concurrently -k -n api,web \"pnpm run dev:api\" \"pnpm run dev:web\"",
+    "dev:web": "cross-env PORT=5173 BASE_PATH=/ pnpm --dir artifacts/library-system run dev",
+    "dev": "concurrently -k -n api,web -c blue,green \"pnpm run dev:api\" \"pnpm run dev:web\"",
     "start": "pnpm run dev",
     "build:web": "cross-env NODE_ENV=production PORT=3000 BASE_PATH=/ pnpm --dir artifacts/library-system run build",
     "build:server": "pnpm run build:web && node scripts/copy-public.mjs && pnpm --dir artifacts/api-server run build",
@@ -27,5 +27,8 @@
     "prettier": "^3.8.1",
     "concurrently": "^9.2.1",
     "cross-env": "^10.1.0"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

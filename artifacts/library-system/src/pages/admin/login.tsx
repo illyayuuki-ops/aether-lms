@@ -23,14 +23,18 @@ export default function AdminLogin() {
   const [mode, setMode] = useState<Mode>("login");
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
-      <Link href="/">
-        <Button variant="ghost" className="absolute top-6 left-6 gap-2 text-muted-foreground">
-          <ArrowLeft className="w-4 h-4" /> Back to Kiosk
-        </Button>
-      </Link>
+    <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4 gap-3">
+      {/* In normal flow, not absolutely positioned: on a short screen an
+          absolute button sat on top of the card. */}
+      <div className="w-full max-w-md flex justify-start">
+        <Link href="/">
+          <Button variant="ghost" className="gap-2 text-muted-foreground -ml-2">
+            <ArrowLeft className="w-4 h-4" /> Back to Kiosk
+          </Button>
+        </Link>
+      </div>
 
-      <div className="w-full max-w-md bg-card rounded-3xl shadow-xl border border-border/60 p-8 md:p-10">
+      <div className="w-full max-w-md max-h-[calc(100vh-7rem)] overflow-y-auto bg-card rounded-3xl shadow-xl border border-border/60 p-6 md:p-8">
         {mode === "login"  && <LoginForm  onForgot={() => setMode("forgot")} onSetup={() => setMode("setup")} />}
         {mode === "forgot" && <ForgotForm onBack={() => setMode("login")} />}
         {mode === "setup"  && <SetupForm  onDone={() => setMode("login")} />}
@@ -74,26 +78,31 @@ function LoginForm({ onForgot, onSetup }: { onForgot: () => void; onSetup: () =>
 
   return (
     <>
-      <div className="w-16 h-16 bg-primary/10 rounded-2xl flex items-center justify-center mx-auto mb-6">
-        <Shield className="w-8 h-8 text-primary" />
+      <div className="w-12 h-12 bg-primary/10 rounded-xl flex items-center justify-center mx-auto mb-3">
+        <Shield className="w-6 h-6 text-primary" />
       </div>
 
-      <h1 className="text-3xl font-display font-bold text-center text-foreground mb-2">Admin Portal</h1>
-      <p className="text-center text-muted-foreground mb-4 text-sm">
+      <h1 className="text-2xl font-display font-bold text-center text-foreground mb-1">Admin Portal</h1>
+      <p className="text-center text-muted-foreground mb-3 text-sm">
         Sign in with your admin credentials to continue.
       </p>
 
-      {/* Librarian instructions */}
-      <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 mb-6 text-sm text-blue-800 space-y-1">
-        <p className="font-semibold text-blue-900">📋 Librarian Guide:</p>
-        <p>• After logging in, go to <strong>Settings → PC Mappings</strong> to assign IP addresses to each PC</p>
-        <p>• Use <strong>Lock All PCs</strong> in the sidebar to lock all student computers at once</p>
-        <p>• Press <strong>Ctrl+M</strong> to force-close the kiosk app on the librarian PC</p>
-        <p>• Press <strong>Ctrl+Q</strong> to quit the kiosk app (when unlocked)</p>
-        <p>• Press <strong>Ctrl+R</strong> to reload the kiosk screen without ending the session</p>
-      </div>
+      {/* Librarian instructions — collapsed by default so the form fits on a
+          small laptop screen without scrolling. */}
+      <details className="bg-blue-50 border border-blue-200 rounded-xl px-3 py-2 mb-4 text-xs text-blue-800">
+        <summary className="font-semibold text-blue-900 cursor-pointer select-none">
+          📋 Librarian guide
+        </summary>
+        <div className="space-y-1 pt-2 pl-1">
+          <p>• After logging in, go to <strong>Settings → PC Mappings</strong> to assign IP addresses to each PC</p>
+          <p>• Use <strong>Lock All PCs</strong> in the sidebar to lock every student computer at once</p>
+          <p>• Press <strong>Ctrl+M</strong> to force-close the kiosk app on this PC</p>
+          <p>• Press <strong>Ctrl+Q</strong> to quit the kiosk app (when unlocked)</p>
+          <p>• Press <strong>Ctrl+R</strong> to reload the screen without ending the session</p>
+        </div>
+      </details>
 
-      <form onSubmit={handleSubmit} className="space-y-5">
+      <form onSubmit={handleSubmit} className="space-y-4">
         {/* Username */}
         <div>
           <label className={labelCls}>Username</label>

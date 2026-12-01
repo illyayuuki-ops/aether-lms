@@ -66,11 +66,13 @@ async function seedMasterAdmin() {
     } else {
       logger.info({ username }, "Master admin seeded from environment credentials.");
     }
+    return true;
   } catch (error) {
     logger.error({ error }, "Failed to seed master admin");
     // In production a broken admin bootstrap should stop the server rather than
     // leave a deployment with no way in.
     if (process.env.NODE_ENV === "production") throw error;
+    return false;
   }
 }
 
@@ -101,7 +103,10 @@ async function sweepGhostSessions() {
 }
 
 async function start() {
-  await seedMasterAdmin();
+  // Track the bootstrap result: the old log claimed "master admin seeded"
+  // unconditionally, which hid a wrong DATABASE_URL behind a healthy-looking
+  // startup message. In development a broken DB now says so plainly.
+  const seeded = await seedMasterAdmin();
 
   setInterval(sweepGhostSessions, 60_000);
   await sweepGhostSessions();
@@ -109,7 +114,16 @@ async function start() {
   const host = process.env.HOST || "0.0.0.0";
 
   const server = app.listen(port, host, () => {
-    logger.info({ port, host }, "Server listening — sweeper active, master admin seeded.");
+    if (seeded) {
+      logger.info({ port, host }, "Server listening — sweeper active, master admin seeded.");
+    } else {
+      logger.warn(
+        { port, host },
+        "Server listening, but the DATABASE IS NOT REACHABLE. " +
+          "Check DATABASE_URL (and that Postgres is running). " +
+          "Logins will fail until this is fixed.",
+      );
+    }
   });
 
   // app.listen's callback never receives an error; listen for it explicitly.

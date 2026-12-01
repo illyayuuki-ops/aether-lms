@@ -700,7 +700,7 @@ function LoginView({ onLogin, currentTime }: { onLogin: (s: any) => void; curren
               Developed by: Pababero, John Raphael • Alemania, Julia Cassandra • Galit, Jake Mathew • Piamonte, Nash Steven
             </p>
             <p className="text-white/55 text-sm">
-              BSIT 2 — 1st Semester, AY 2025–2026
+              BSIT 2 — 2nd Semester, AY 2025–2026
             </p>
           </div>
         </div>

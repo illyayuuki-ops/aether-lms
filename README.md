@@ -38,6 +38,15 @@ pnpm dev
 Open <http://localhost:5173>. On an empty database the API prints the seeded
 super-admin credentials to the console on first boot (see *Environment* below).
 
+`.env` is loaded automatically by the API's `start` script
+(`node --env-file-if-exists=../../.env`, Node 22+). Real environment variables
+still take precedence, so the same command works on a server that sets them
+through Windows or systemd. If the database is unreachable the API now says so
+explicitly — it used to log "master admin seeded" regardless.
+
+`pnpm dev` pins the web process to port 5173. Without that, Vite inherited
+`PORT` from the API and the two fought over port 3000 (`EADDRINUSE`).
+
 ### Production build
 
 ```bash
@@ -57,6 +66,9 @@ See `.env.example` for the full list. The important ones:
 | `SETUP_CODE` | no | Enables `POST /api/admin/auth/first-setup`; disabled when unset |
 | `CORS_ORIGINS` | no | Comma-separated allowlist; blank mirrors any origin |
 | `ANTHROPIC_API_KEY` | no | Enables the AI insights card on Analytics |
+
+Node 22 or newer is required (`engines.node`), because `.env` loading uses
+Node's built-in `--env-file-if-exists` flag rather than a `dotenv` dependency.
 
 ## Database
 
@@ -84,6 +96,24 @@ powershell -ExecutionPolicy Bypass -File scripts\backup-db.ps1
 Writes a timestamped `pg_dump` to `$HOME\aether-lms-backups` (outside the
 repo, on purpose) and keeps the most recent 14.
 
+### Copying the database to another server
+
+To stand up a second library with the existing data, or to move a database
+between machines:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\restore-data.ps1 `
+  -DumpFile "$HOME\aether_lms_backup.sql"
+```
+
+It creates the target database if needed, restores the dump, then applies the
+schema changes made after that dump was taken (`admins.secret_code`, the session
+unique indexes). Every step is idempotent, so a re-run is safe, and it refuses
+to overwrite a database that already holds students unless you pass `-Force`.
+Use `-TargetDb` to restore alongside an existing database instead of replacing
+it. It also rejects a UTF-16 dump — the encoding PowerShell 5.1 produces with
+`>`, which `psql` cannot read.
+
 ### Seeding
 
 `pnpm db:seed` reads a `pg_dump`-style SQL file. It defaults to the fictional
@@ -94,6 +124,56 @@ login.
 
 > **Never commit a real database dump.** Student names, IDs and credentials are
 > personal data. `.gitignore` blocks `*.sql` by default.
+
+## Kiosk installer and PC roles
+
+`pnpm build:kiosk` produces one installer, `artifacts/kiosk-electron/release/`.
+**The same file is used on every PC** in every library — there is no per-site
+build. On first launch the app asks what that computer is for:
+
+| Role | What it does | Server address |
+| --- | --- | --- |
+| **Server (this PC)** | Hosts the API and database. Opens the admin dashboard. Never locks. Broadcasts itself on the LAN so client PCs find it. | always `localhost` |
+| **Student kiosk** | Locks the PC down, shows the student login, auto-starts on Windows login. | the server's LAN address |
+| **Librarian only** | That librarian's own PC. Opens the admin dashboard. Never locks, never auto-starts. | the server's LAN address |
+
+The choice is stored in `%APPDATA%\Aether LMS Kiosk\config.json` and can be
+redone by deleting that folder and relaunching the app, or by pressing
+`Ctrl+M` to quit and re-running setup.
+
+**Finding the server.** Choosing *Student kiosk* or *Librarian only* shows an
+address field with a **Find server** button. The app broadcasts a UDP probe on
+port `41234`; the server-role PC answers with its address. This is why a second
+library on a different LAN needs no rebuild — its server announces itself and
+its client PCs find it. The address is verified against `/api/healthz` before
+it is saved, so a typo cannot leave a student PC that can never log in.
+
+**Bulk rollout.** Put a `server-ip.txt` (first line = `http://192.168.1.50:3000`)
+next to the installer and the address field is pre-filled; staff only pick the
+role. The installer never writes a role itself, and never overwrites a PC that
+has already been set up.
+
+**Disabling hardware acceleration.** Add `"disableGpu": true` to a
+`config.default.json` on a machine with a problematic graphics driver.
+
+### Several servers (failover)
+
+A client PC can be given backup addresses, tried in order when its main server
+stops answering. Set them in the app's setup screen under **Backup servers**.
+
+> **A backup server must use the same database as the primary.** Two servers
+> running two separate Postgres instances is *not* redundancy — each accumulates
+> its own students and sessions, and the two silently diverge. The software has
+> no replication, so a second server either points at the primary's database
+> (over the LAN) or it is a different, independent library.
+>
+> What the backup-address feature actually buys you: a second machine that can
+> serve the *same* database when the first one's process, network card or power
+> fails — not an independent copy of the data.
+
+For resilience without sharing a database, keep `pg_dump` backups
+(`scripts\backup-db.ps1`) and restore into a standby with
+`scripts\restore-data.ps1`; that gives you a recent copy, not automatic failover.
 
 ## Testing
 

@@ -2,7 +2,22 @@
 const { app, BrowserWindow, globalShortcut, ipcMain, shell, screen, powerMonitor } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
-const os = require("node:os");
+const {
+  configPath,
+  clearConfig,
+  loadConfig,
+  saveConfig,
+  setupComplete,
+  startPageFor,
+  isUnlockedRole,
+  serverList,
+  resolveActiveServer,
+  normalizeUrl,
+  probeServer,
+  listenForServers,
+  startDiscoveryBeacon,
+} = require("./config");
+const { openSetupWindow } = require("./setup-window");
 
 let mainWindow = null;
 let badgeWindow = null;
@@ -33,28 +48,47 @@ try {
   }
 } catch { }
 
-// ─── Load config ─────────────────────────────────────────────────────────────
-function loadConfig() {
-  const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
-  const configPaths = [
-    path.join(appData, "Aether LMS Kiosk", "config.json"),
-    path.join(app.getPath("userData"), "config.json"),
-    path.join(__dirname, "..", "config.default.json"),
-    path.join(process.resourcesPath, "config.default.json"),
-  ];
-  for (const p of configPaths) {
-    try {
-      if (fs.existsSync(p)) {
-        const raw = fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "");
-        const parsed = JSON.parse(raw);
-        if (parsed.serverUrl) {
-          parsed.serverUrl = parsed.serverUrl.replace(/\/+$/, "");
-          return parsed;
-        }
-      }
-    } catch { }
-  }
-  return { serverUrl: "http://localhost:3000", autoLaunch: true };
+// ─── Runtime role ───────────────────────────────────────────────────────────
+// loadConfig() lives in config.js. This wrapper caches the result so the rest
+// of main.js can read the current role without re-reading disk.
+let _config = null;
+let discoveryBeacon = null;
+
+function currentConfig() {
+  if (!_config) _config = loadConfig();
+  return _config;
+}
+
+function currentRole() {
+  return currentConfig().mode || null;
+}
+
+// Roles that must never lock the PC down (config.js owns the rule: a server
+// that also serves students locks like a kiosk).
+function roleIsUnlocked() {
+  return isUnlockedRole(currentConfig());
+}
+
+// The address currently in use. When failover is configured this is whichever
+// server answered last, which may not be the primary in config.json.
+let activeServerUrl = null;
+
+function currentServerUrl() {
+  return activeServerUrl || currentConfig().serverUrl;
+}
+
+// Tries every configured address once and remembers the first that answers.
+// With one configured server this is a single probe.
+async function resolveActiveServerAsync() {
+  const config = currentConfig();
+  if (serverList(config).length < 2) return;
+  try {
+    const url = await resolveActiveServer(config);
+    if (url) {
+      if (url !== config.serverUrl) console.log(`[kiosk] primary down, using ${url}`);
+      activeServerUrl = url;
+    }
+  } catch { /* keep the primary; the error page explains the problem */ }
 }
 
 // ─── Global-shortcut lockdown helpers ──────────────────────────────────────────
@@ -93,6 +127,8 @@ function applyKioskChrome() {
 
 function lock() {
   if (!mainWindow) return;
+  // A server or librarian PC must never be locked down by a stray kiosk event.
+  if (roleIsUnlocked()) return;
   isLocked = true;
   isSessionActive = false;
   isDesktopMode = false;
@@ -102,6 +138,7 @@ function lock() {
 
 function sessionActive() {
   if (!mainWindow) return;
+  if (roleIsUnlocked()) return;
   isSessionActive = true;
   isLocked = false;
   isDesktopMode = false;
@@ -296,8 +333,12 @@ function connectToServerEvents(serverUrl) {
 
 // ─── Create window ────────────────────────────────────────────────────────────
 function createWindow() {
-  const config = loadConfig();
-  const serverUrl = config.serverUrl;
+  const config = currentConfig();
+  const serverUrl = currentServerUrl();
+  // Server and librarian roles open straight into the admin dashboard; a server
+  // that also serves students, and a kiosk, open the student login.
+  const startUrl = startPageFor({ ...config, serverUrl });
+  const unlockedRole = roleIsUnlocked();
 
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -345,12 +386,51 @@ function createWindow() {
     return { action: "deny" };
   });
 
+  // When a server goes down mid-session, try the next configured address before
+  // showing an error. A single-server deployment just falls straight through.
+  let failoverInFlight = false;
+  async function tryFailover() {
+    if (failoverInFlight) return false;
+    const list = serverList(config);
+    if (list.length < 2) return false;
+    failoverInFlight = true;
+    try {
+      const remaining = list.filter((u) => u !== serverUrl);
+      for (const candidate of remaining) {
+        const check = await probeServer(candidate);
+        if (check.ok) {
+          activeServerUrl = check.url;
+          const page = startPageFor({ ...config, serverUrl: check.url });
+          console.log(`[kiosk] failing over to ${check.url}`);
+          await mainWindow.loadURL(page);
+          connectToServerEvents(check.url);
+          return true;
+        }
+      }
+      return false;
+    } finally {
+      failoverInFlight = false;
+    }
+  }
+
   mainWindow.webContents.on("did-fail-load", (_e, code) => {
     if (code === -3) return;
+    // A dead primary with a live standby should switch over silently.
+    tryFailover().then((switched) => { if (!switched) showLoadError(); });
+  });
+
+  function showLoadError() {
+    // Unlocked roles get a plain retry page; only the kiosk should look locked.
+    if (unlockedRole) {
+      mainWindow && mainWindow.loadURL(
+        `data:text/html,<body style="background:%23f8fafc;color:%23334155;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;max-width:460px"><h2>Cannot reach the Aether LMS server</h2><p style="color:%2364748b;font-size:14px">Tried <code>${serverUrl}</code>. Start the server, then press Ctrl+R to retry.</p></div></body>`
+      );
+      return;
+    }
     mainWindow && mainWindow.loadURL(
       `data:text/html,<body style="background:#0f172a;color:white;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Aether LMS</h2><p>Cannot connect to server.</p><p style="color:#94a3b8;font-size:13px">Make sure the server is running, then press Ctrl+R to retry.</p></div></body>`
     );
-  });
+  }
 
   mainWindow.once("ready-to-show", () => {
     mainWindow.setClosable(true);
@@ -360,8 +440,8 @@ function createWindow() {
     mainWindow.focus();
   });
 
-  mainWindow.loadURL(serverUrl).catch((err) => {
-    console.error("[kiosk] Failed to load URL:", serverUrl, err);
+  mainWindow.loadURL(startUrl).catch((err) => {
+    console.error("[kiosk] Failed to load URL:", startUrl, err);
   });
 
   mainWindow.webContents.on("render-process-gone", (_e, details) => {
@@ -411,7 +491,10 @@ ipcMain.on("kiosk:set-desktop-mode", (_e, enabled, sessionInfo) => {
 });
 
 // Go to Desktop button
-ipcMain.on("kiosk:desktop-mode", (_e, sessionInfo) => enterDesktopMode(sessionInfo));
+ipcMain.on("kiosk:desktop-mode", (_e, sessionInfo) => {
+  if (roleIsUnlocked()) return;
+  enterDesktopMode(sessionInfo);
+});
 
 // Restore from desktop mode
 ipcMain.on("kiosk:restore", () => exitDesktopMode());
@@ -423,21 +506,152 @@ ipcMain.on("kiosk:end-session", () => {
   }
 });
 
+// ─── First-run setup ─────────────────────────────────────────────────────────
+// Shown once, when config.json has no mode yet. Writes the role, then restarts
+// so every role-dependent decision is made against a settled config.
+
+let setupWindow = null;
+
+ipcMain.handle("setup:probe", async (_e, url) => probeServer(url));
+
+ipcMain.handle("setup:discover", async () => {
+  return listenForServers(3500);
+});
+
+ipcMain.handle("setup:complete", async (_e, payload) => {
+  try {
+    const mode = payload && payload.mode;
+    if (!["server", "kiosk", "librarian"].includes(mode)) {
+      return { ok: false, error: "Unknown role." };
+    }
+
+    let serverUrl = "http://localhost:3000";
+    let serverUrls = [];
+    if (mode !== "server") {
+      const normalized = normalizeUrl(payload.serverUrl);
+      if (!normalized) return { ok: false, error: "Enter a valid server address." };
+      // Re-verify before saving: a typo here means a student PC that can never
+      // log anyone in, which is far harder to diagnose later than right now.
+      const check = await probeServer(normalized);
+      if (!check.ok) return { ok: false, error: "That server did not respond. Check the address." };
+      serverUrl = normalized;
+
+      // Backup addresses are optional, but an unusable one must not be saved
+      // silently: it would only surface later, during an outage.
+      const rawBackups = Array.isArray(payload.serverUrls) ? payload.serverUrls : [];
+      for (const raw of rawBackups) {
+        const backup = normalizeUrl(raw);
+        if (!backup) return { ok: false, error: `Backup address looks wrong: ${raw}` };
+        if (backup !== serverUrl && !serverUrls.includes(backup)) serverUrls.push(backup);
+      }
+    }
+
+    const previous = currentConfig();
+    const serveStudents = mode === "server" && Boolean(payload.serveStudents);
+    saveConfig({
+      mode,
+      serverUrl,
+      ...(serverUrls.length ? { serverUrls } : {}),
+      // A server that also serves students locks like a kiosk, so it needs the
+      // student login page and the same restart-on-login treatment.
+      ...(mode === "server" ? { serveStudents } : {}),
+      autoLaunch: mode === "kiosk" || serveStudents,
+      // Carry over any operator tweaks already present.
+      ...(previous.disableGpu ? { disableGpu: true } : {}),
+    });
+
+    _config = null;
+    relaunchAfterSetup();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || "Could not save settings." };
+  }
+});
+
+function relaunchAfterSetup() {
+  try {
+    if (setupWindow && !setupWindow.isDestroyed()) setupWindow.destroy();
+  } catch { }
+  setupWindow = null;
+  app.relaunch();
+  app.exit(0);
+}
+
+function showSetupWindow() {
+  if (setupWindow && !setupWindow.isDestroyed()) {
+    setupWindow.focus();
+    return;
+  }
+  // Prefill: an existing config (after "Reset setup") or a server-ip.txt placed
+  // next to the installer, which keeps bulk deployment scriptable.
+  const existing = loadConfig();
+  const prefill = {};
+  if (existing.serverUrl && !existing.serverUrl.includes("localhost")) {
+    prefill.serverUrl = existing.serverUrl;
+  }
+  try {
+    const sidecar = path.join(path.dirname(process.execPath), "server-ip.txt");
+    const alt = path.join(__dirname, "..", "server-ip.txt");
+    for (const candidate of [sidecar, alt]) {
+      if (fs.existsSync(candidate)) {
+        const first = fs.readFileSync(candidate, "utf8").split(/\r?\n/)[0].trim();
+        const normalized = normalizeUrl(first);
+        if (normalized) prefill.serverUrl = normalized;
+        break;
+      }
+    }
+  } catch { }
+  setupWindow = openSetupWindow(prefill, () => { setupWindow = null; });
+}
+
+// Exposed for the diagnostics page / support: re-run the role chooser.
+ipcMain.on("kiosk:reset-setup", () => {
+  clearConfig();
+  app.relaunch();
+  app.exit(0);
+});
+
 // ─── Global shortcuts ─────────────────────────────────────────────────────────
 app.whenReady().then(() => {
-  const config = loadConfig();
+  const config = currentConfig();
+
+  // No role chosen yet → this is a fresh install. Show the setup screen and
+  // stop here; completeSetup() relaunches into the chosen role.
+  if (!setupComplete(config)) {
+    showSetupWindow();
+    return;
+  }
+
   const serverUrl = config.serverUrl;
 
-  if (config.autoLaunch !== false) {
+  // Server role: advertise this PC on the LAN so client installs find it
+  // without anyone typing an IP address. This stays on even when the server
+  // also serves students — it is still the box that owns the database.
+  if (config.mode === "server") {
+    discoveryBeacon = startDiscoveryBeacon();
+  }
+
+  // Auto-launch on login is wanted by kiosks, not by the server or a
+  // librarian's own workstation.
+  const startsOnLogin = config.mode === "kiosk" ||
+    (config.mode === "server" && config.serveStudents);
+  if (config.autoLaunch !== false && startsOnLogin) {
     app.setLoginItemSettings({
       openAtLogin: true,
       openAsHidden: false,
       name: "Aether LMS Kiosk",
     });
+  } else if (config.mode) {
+    // Clear a stale login item left behind by a previous kiosk role.
+    app.setLoginItemSettings({ openAtLogin: false, name: "Aether LMS Kiosk" });
   }
 
-  createWindow();
-  connectToServerEvents(serverUrl);
+  // Pick a reachable server up front so a dead primary does not flash an error
+  // page before failover has had a chance to run.
+  resolveActiveServerAsync().then(() => {
+    createWindow();
+    connectToServerEvents(currentServerUrl());
+  });
 
   globalShortcut.register("Control+R", () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -472,7 +686,10 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-app.on("will-quit", () => { globalShortcut.unregisterAll(); });
+app.on("will-quit", () => {
+  globalShortcut.unregisterAll();
+  if (discoveryBeacon) { try { discoveryBeacon.stop(); } catch { } }
+});
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) { app.quit(); }
