@@ -1,39 +1,33 @@
 ; installer.nsh — Aether LMS Kiosk NSIS custom install script
 ;
-; Included via the nsis "include" option in package.json. Electron-builder
-; calls customInstall() after the app files are copied and before the
-; shortcut/finish page, and customUnInstall() during uninstall.
+; Included via the nsis "include" option in package.json. Electron-builder calls
+; customInstall() after the app files are copied, and customUnInstall() during
+; uninstall. This is the ONLY installer script that is compiled — the old
+; build/installer.nsh was never referenced and has been removed.
 ;
-; The kiosk reads its runtime config from
-;   %APPDATA%\Aether LMS Kiosk\config.json
-; (see src/main.js loadConfig / earlyPaths). This script writes that file at
-; install time so student PCs work with zero manual PowerShell — the admin
-; just runs the installer.
+; DELIBERATE DESIGN CHOICE: this script does NOT ask which role the PC has.
+; Installing silently into one role used to be the only option, but it meant
+; every library needed its own rebuilt .exe and a silent install could strand a
+; student PC with the wrong address. Instead the app shows a one-time setup
+; screen on first launch (see src/setup-window.js) where the librarian picks:
 ;
-; The server IP is overridable without rebuilding: drop a text file named
-; server-ip.txt next to the installer exe and its first line is used as the
-; serverUrl. If the file is absent, the baked-in default is used.
+;     Server (this PC) | Student kiosk | Librarian only
 ;
-; All helpers are NSIS preprocessor macros (not Functions) so that
-; !ifmacrodef customInstall in electron-builder's installSection.nsh sees a
-; real macro and the compiler does not warn about unreferenced functions.
+; That makes this installer genuinely universal: the same file works on the
+; server PC, on every student PC, and on the librarian's own PC, in any library,
+; on any LAN. The installer's only job is to hand the app a starting point.
+;
+; server-ip.txt next to the installer still works for bulk rollout: its first
+; line is used to pre-fill the address field, so a lab can be deployed without
+; typing anything beyond picking "Student kiosk".
 
-; Fallback only — set the real address with a server-ip.txt file next to the
-; installer (first line), or rebuild with this define changed. Keeping the
-; school's private IP out of a public repo.
-!define DEFAULT_SERVER_URL "http://localhost:3000"
-!define DEFAULT_EMERGENCY_PIN ""
+!include "installerConfig.nsh"
 
-!define KIOSK_APPDATA_DIR "$APPDATA\Aether LMS Kiosk"
-!define KIOSK_CONFIG_FILE "${KIOSK_APPDATA_DIR}\config.json"
 !define SERVER_IP_FILE "$EXEDIR\server-ip.txt"
 
 ; ─── Trim trailing CR / LF from a string ─────────────────────────────────────
 ; Expects the string on the stack, returns the trimmed string on the stack.
 ; Pure built-in NSIS — no ${TrimNewLines} macro (not always available).
-; FileRead appends at most one "\r\n" at the end of the line it returns, so a
-; fixed two-pass strip is enough and needs no labels (which would collide
-; across macro expansions).
 !macro TrimTrailing
   Exch $0
   StrCpy $1 $0 1 -1
@@ -46,9 +40,8 @@
 !macroend
 
 ; ─── Read an optional server-ip.txt next to the installer ────────────────────
-; Pushes the override URL on the stack, or "" if the file is missing/invalid
-; (the caller then substitutes the baked-in default). Written label-free so
-; the macro can expand more than once without duplicate-label errors.
+; Pushes the override URL on the stack, or "" if the file is missing/invalid.
+; Label-free so the macro can expand more than once safely.
 !macro ReadServerUrl
   Push $0
   Push $1
@@ -63,7 +56,6 @@
       !insertmacro TrimTrailing
       Pop $0
   ; Reject anything that doesn't start with http:// or https://
-  ; (StrCmp is exact-match only, so compare the first 7/8 chars.)
   StrCpy $1 $0 7
   StrCmp $1 "http://" 0 +3
     Goto keep
@@ -77,47 +69,51 @@ keep:
   Exch $0
 !macroend
 
-; ─── Write %APPDATA%\Aether LMS Kiosk\config.json ────────────────────────────
+; ─── Seed %APPDATA%\Aether LMS Kiosk\config.json ─────────────────────────────
+; Writes an address-only config with NO "mode" key. The app treats a config
+; without a mode as "not set up yet" and shows the role chooser, so the
+; pre-filled address is all this needs to provide.
 !macro WriteKioskConfig
   Push $0
   Push $1
   Push $2
-  ; Ensure the appdata directory exists (CreateDirectory returns 0 on success)
   CreateDirectory "${KIOSK_APPDATA_DIR}"
-  ; Read the server URL (override file or default)
+
+  ; Never overwrite a config that already has a role: reinstalling or upgrading
+  ; the app must not silently reset a configured PC back to the setup wizard.
+  ; The app writes ${KIOSK_MODE_FILE} when setup completes, so its presence is
+  ; the single, unambiguous "this PC is already configured" signal.
+  IfFileExists "${KIOSK_MODE_FILE}" Skip
+
   !insertmacro ReadServerUrl
   Pop $0
   StrCmp $0 "" 0 +2
     StrCpy $0 "${DEFAULT_SERVER_URL}"
-  ; $1 = emergencyPin
-  StrCpy $1 "${DEFAULT_EMERGENCY_PIN}"
-  ; Build the JSON payload. NSIS FileWrite needs (handle, text).
+
   FileOpen  $2 "${KIOSK_CONFIG_FILE}" "w"
   StrCmp $2 "" 0 +2
     Goto WriteDone
   FileWrite $2 '{"serverUrl":"'
   FileWrite $2 $0
-  FileWrite $2 '","emergencyPin":"'
-  FileWrite $2 $1
   FileWrite $2 '","autoLaunch":true}'
   FileClose $2
 WriteDone:
+Skip:
   Pop $2
   Pop $1
   Pop $0
 !macroend
 
-; ─── Install-time hook (electron-builder's installSection.nsh uses
-; ─── !ifmacrodef customInstall, so this must be a preprocessor macro) ────────
+; ─── Install-time hook ───────────────────────────────────────────────────────
 !macro customInstall
   !insertmacro WriteKioskConfig
 !macroend
 
-; ─── Uninstall-time hook (uninstaller.nsh uses !ifmacrodef customUnInstall)
-; ─── deleteAppDataOnUninstall (set in package.json) already removes
-; ─── %APPDATA%\Aether LMS Kiosk, so config.json is gone automatically. This
-; ─── hook is intentionally a no-op so we never accidentally preserve a stale
-; ─── config across a reinstall on a different network.
+; ─── Uninstall-time hook ─────────────────────────────────────────────────────
+; deleteAppDataOnUninstall (set in package.json) already removes
+; %APPDATA%\Aether LMS Kiosk, so config.json and the mode marker go with it.
+; Kept as an explicit no-op so nobody adds cleanup here that would leave a stale
+; config behind after a reinstall on a different network.
 !macro customUnInstall
-  ; No-op: deleteAppDataOnUninstall handles cleanup.
+  ; No-op on purpose.
 !macroend

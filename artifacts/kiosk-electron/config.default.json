@@ -1,5 +1,5 @@
 {
   "serverUrl": "http://localhost:3000",
   "autoLaunch": true,
-  "comment": "serverUrl points the kiosk at the ADMIN PC. At install time the NSIS script uses the first line of a 'server-ip.txt' file placed next to the installer, falling back to the baked-in DEFAULT_SERVER_URL in installer.nsh. The installer does NOT prompt for it. Set autoLaunch to false to stop the kiosk starting on Windows login."
+  "comment": "Fallback only. The real settings live in %APPDATA%\\Aether LMS Kiosk\\config.json, written by the app's one-time setup screen (which role this PC has, and the server address). This file is read only when no per-PC config exists, e.g. when running from source. Modes: server | kiosk | librarian."
 }

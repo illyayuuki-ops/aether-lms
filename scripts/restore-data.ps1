@@ -1,0 +1,232 @@
+# restore-data.ps1 — copy an Aether LMS database to another Postgres server.
+#
+# Use this to populate a NEW library's server with the existing library's data,
+# or to move a database between machines. It is safe to re-run: every step is
+# idempotent, and it refuses to overwrite a database that already has students
+# unless you pass -Force.
+#
+# PowerShell 5.1 compatible. Nothing here is destructive on the SOURCE.
+#
+#   .\scripts\restore-data.ps1 -DumpFile "$HOME\aether_lms_backup.sql"
+#   .\scripts\restore-data.ps1 -DumpFile "$HOME\aether_lms_backup.sql" -TargetDb aether_lms_2024
+#
+# What it does:
+#   1. Finds psql.exe / createdb.exe (PATH, then Program Files).
+#   2. Creates the target database if it does not exist.
+#   3. Restores the .sql dump into it.
+#   4. Applies the schema changes made after the dump was taken
+#      (admins.secret_code, the session unique indexes and indexes).
+#   5. Prints row counts so you can confirm the data arrived.
+
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$DumpFile,
+
+    [string]$TargetDb = "aether_lms",
+    [string]$DbHost = "localhost",
+    [string]$DbPort = "5432",
+    [string]$DbUser = "postgres",
+
+    # Overwrite a target database that already contains students.
+    [switch]$Force
+)
+
+$ErrorActionPreference = "Stop"
+
+function Write-Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
+function Write-Ok($msg)   { Write-Host "    $msg" -ForegroundColor Green }
+function Write-Warn2($msg) { Write-Host "    $msg" -ForegroundColor Yellow }
+
+# ─── Locate the PostgreSQL tools ────────────────────────────────────────────
+function Find-PgTool([string]$name) {
+    $cmd = Get-Command $name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    # Standard install locations, newest version first.
+    $roots = @("C:\Program Files\PostgreSQL", "C:\Program Files (x86)\PostgreSQL")
+    $found = @()
+    foreach ($root in $roots) {
+        if (-not (Test-Path $root)) { continue }
+        $found += Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName "bin\$name.exe" } |
+            Where-Object { Test-Path $_ }
+    }
+    if ($found.Count -gt 0) { return $found[0] }
+    return $null
+}
+
+Write-Step "Checking PostgreSQL tools"
+$psql = Find-PgTool "psql"
+$createdb = Find-PgTool "createdb"
+if (-not $psql) {
+    Write-Host "Could not find psql.exe." -ForegroundColor Red
+    Write-Host "Install PostgreSQL from https://www.postgresql.org/download/windows/ " -ForegroundColor Red
+    Write-Host "or add its bin folder to PATH, then run this again." -ForegroundColor Red
+    exit 1
+}
+Write-Ok "psql    : $psql"
+Write-Ok "createdb: $createdb"
+
+# ─── Validate the dump ──────────────────────────────────────────────────────
+Write-Step "Checking the dump file"
+if (-not (Test-Path $DumpFile)) {
+    Write-Host "Dump file not found: $DumpFile" -ForegroundColor Red
+    exit 1
+}
+$dumpItem = Get-Item $DumpFile
+Write-Ok ("Found {0} ({1:N0} bytes)" -f $dumpItem.Name, $dumpItem.Length)
+
+# PowerShell's `>` operator writes UTF-16, which psql cannot read. A dump
+# extracted that way is exactly twice its true size and every byte is padded
+# with a zero. Catch it here rather than during a restore.
+$head = [System.IO.File]::ReadAllBytes($DumpFile) | Select-Object -First 4
+if ($head.Length -ge 2 -and $head[0] -eq 0xFF -and $head[1] -eq 0xFE) {
+    Write-Host "This file is UTF-16 encoded and cannot be read by psql." -ForegroundColor Red
+    Write-Host "Re-extract it with cmd instead of PowerShell redirection:" -ForegroundColor Yellow
+    Write-Host '  cmd /c "git show <commit>:dump.sql > %USERPROFILE%\aether_lms_backup.sql"' -ForegroundColor Yellow
+    exit 1
+}
+if ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) {
+    Write-Warn2 "File starts with a UTF-8 BOM; psql usually tolerates it, continuing."
+}
+
+# ─── Connection environment ─────────────────────────────────────────────────
+$env:PGHOST = $DbHost
+$env:PGPORT = $DbPort
+$env:PGUSER = $DbUser
+if ($env:PGPASSWORD) {
+    Write-Warn2 "Using PGPASSWORD from the environment."
+} else {
+    Write-Host "    You will be asked for the '$DbUser' password." -ForegroundColor DarkGray
+    Write-Host "    To skip the prompt for this session: `$env:PGPASSWORD = 'yourpassword'" -ForegroundColor DarkGray
+}
+
+# ─── Does the target database already exist? ────────────────────────────────
+Write-Step "Looking for database '$TargetDb'"
+$exists = & $psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$TargetDb'" 2>$null
+$dbExists = ($exists -eq "1")
+
+if ($dbExists) {
+    Write-Ok "Database exists."
+    $studentCount = (& $psql -d $TargetDb -tAc "SELECT count(*) FROM students" 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        # Table missing => the database exists but is empty/uninitialised.
+        $studentCount = "0"
+    }
+    $studentCount = ($studentCount | Out-String).Trim()
+    if ($studentCount -and [int]$studentCount -gt 0) {
+        if (-not $Force) {
+            Write-Host ""
+            Write-Host "Database '$TargetDb' already contains $studentCount students." -ForegroundColor Yellow
+            Write-Host "Re-run with -Force to replace its contents, or pick another -TargetDb." -ForegroundColor Yellow
+            exit 1
+        }
+        Write-Warn2 "-Force given: existing data will be replaced."
+    }
+} else {
+    Write-Step "Creating database '$TargetDb'"
+    if ($createdb) {
+        & $createdb $TargetDb
+    } else {
+        & $psql -c "CREATE DATABASE `"$TargetDb`""
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Could not create the database." -ForegroundColor Red
+        exit 1
+    }
+    Write-Ok "Created."
+}
+
+# ─── Restore ────────────────────────────────────────────────────────────────
+Write-Step "Restoring the dump into '$TargetDb'"
+Write-Host "    This can take a minute for a large library." -ForegroundColor DarkGray
+
+# ON_ERROR_STOP makes psql fail loudly instead of continuing past a broken
+# statement and leaving a half-restored database.
+& $psql --dbname $TargetDb --file $DumpFile --set ON_ERROR_STOP=on --quiet
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ""
+    Write-Host "Restore failed (psql exit $LASTEXITCODE)." -ForegroundColor Red
+    Write-Host "If every table already exists, the target already had this schema." -ForegroundColor Yellow
+    Write-Host "Re-run with -Force to replace it, or use a fresh -TargetDb name." -ForegroundColor Yellow
+    exit 1
+}
+Write-Ok "Restore finished."
+
+# ─── Schema changes made after the dump was taken ───────────────────────────
+# The dump predates these. They are all IF NOT EXISTS / idempotent, so running
+# them on an already-current database is a no-op. Same statements used on the
+# school server — see README "Database".
+Write-Step "Applying schema updates newer than the dump"
+
+$schemaFixes = @"
+ALTER TABLE admins ADD COLUMN IF NOT EXISTS secret_code text;
+
+UPDATE "sessions" s
+   SET is_active     = false,
+       logout_reason = COALESCE(s.logout_reason, 'inactivity'),
+       logout_time   = COALESCE(s.logout_time, now())
+ WHERE s.is_active = true
+   AND s.id NOT IN (SELECT min(id) FROM "sessions" WHERE is_active = true GROUP BY computer_number);
+
+UPDATE "sessions" s
+   SET is_active     = false,
+       logout_reason = COALESCE(s.logout_reason, 'inactivity'),
+       logout_time   = COALESCE(s.logout_time, now())
+ WHERE s.is_active = true
+   AND s.id NOT IN (SELECT min(id) FROM "sessions" WHERE is_active = true GROUP BY student_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS "sessions_one_active_per_computer"
+  ON "sessions" ("computer_number") WHERE "is_active" = true;
+
+CREATE UNIQUE INDEX IF NOT EXISTS "sessions_one_active_per_student"
+  ON "sessions" ("student_id") WHERE "is_active" = true;
+
+CREATE INDEX IF NOT EXISTS "sessions_login_time_idx" ON "sessions" ("login_time");
+CREATE INDEX IF NOT EXISTS "sessions_active_idx" ON "sessions" ("is_active");
+"@
+
+$tmpSql = Join-Path $env:TEMP "aether-schema-fixes.sql"
+# Write as UTF-8 without BOM so psql does not choke on the first statement.
+[System.IO.File]::WriteAllText($tmpSql, $schemaFixes, (New-Object System.Text.UTF8Encoding($false)))
+
+& $psql --dbname $TargetDb --file $tmpSql --set ON_ERROR_STOP=on --quiet
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Schema update failed (psql exit $LASTEXITCODE)." -ForegroundColor Red
+    Remove-Item $tmpSql -ErrorAction SilentlyContinue
+    exit 1
+}
+Remove-Item $tmpSql -ErrorAction SilentlyContinue
+Write-Ok "Schema is current."
+
+# ─── Verify ─────────────────────────────────────────────────────────────────
+Write-Step "Verifying"
+$verify = @"
+SELECT 'students      ' || count(*) FROM students
+UNION ALL SELECT 'admins        ' || count(*) FROM admins
+UNION ALL SELECT 'sessions      ' || count(*) FROM sessions
+UNION ALL SELECT 'active now    ' || count(*) FROM sessions WHERE is_active = true
+UNION ALL SELECT 'pc_settings   ' || count(*) FROM pc_settings;
+"@
+
+& $psql --dbname $TargetDb -c $verify
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Verification query failed." -ForegroundColor Red
+    exit 1
+}
+
+# The app must never ship with leftover active sessions: a student would find
+# a PC already "in use" by someone who left long ago.
+$active = (& $psql -d $TargetDb -tAc "SELECT count(*) FROM sessions WHERE is_active = true" | Out-String).Trim()
+if ($active -and [int]$active -gt 0) {
+    Write-Warn2 "$active session(s) are still marked active in the copy."
+    Write-Warn2 "The server closes stale ones at startup, but if a student sees"
+    Write-Warn2 "'in use' on a fresh install, end those sessions from the admin dashboard."
+}
+
+Write-Host ""
+Write-Host "Done. Database '$TargetDb' is ready." -ForegroundColor Green
+Write-Host "Start the app with DATABASE_URL pointing at it:" -ForegroundColor Gray
+Write-Host "  postgresql://${DbUser}:PASSWORD@${DbHost}:${DbPort}/$TargetDb" -ForegroundColor Gray
