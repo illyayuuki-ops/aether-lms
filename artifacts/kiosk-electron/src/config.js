@@ -123,25 +123,65 @@ function clearConfig() {
 }
 
 // ─── Role behaviour ─────────────────────────────────────────────────────────
-// A server PC can additionally serve student logins (serveStudents). That is
-// what makes an "every PC is also a server" deployment possible: the same box
-// hosts the API and still shows the student login screen.
+// Four roles, chosen once. The older `serveStudents` boolean is still honoured
+// for configs written before these options existed.
 //
-// Turning it on means the PC locks when a student is using it, so it must never
-// lose the librarian's way back in. main.js registers the Ctrl+M escape
-// unconditionally on this role.
+//   server        — hosts the API + DB, opens /admin, never locks
+//   server-login  — the server PC, but also shows the student login screen.
+//                   Students use it, and it locks ONLY while a student session
+//                   is running; ending the session releases the lock. The
+//                   librarian keeps normal access in between, so this can never
+//                   trap them the way a fully-locked server does.
+//   kiosk         — a student station: locks down, auto-starts on login
+//   librarian     — that librarian's own PC: /admin only, never locks
 
-function roleCanServeStudents(config) {
-  return Boolean(config && config.mode === "server" && config.serveStudents);
+const ROLES = ["server", "server-login", "kiosk", "librarian"];
+
+// Normalises the stored shape. Returns one of ROLES, or null when the PC has
+// not been through setup.
+function normalizeRole(config) {
+  if (!config) return null;
+  let mode = config.mode;
+  if (!mode) return null;
+  // Pre-existing config: a server with serveStudents was a fully locked server.
+  // Keep that behaviour under its own name rather than silently loosening it.
+  if (mode === "server" && config.serveStudents) return "server-locked";
+  if (!ROLES.includes(mode) && mode !== "server-locked") return null;
+  return mode;
 }
 
-// Roles that must never lock the PC down *by default*. A server that serves
-// students is excluded: it locks exactly like a kiosk.
+// True when this PC shows the student login screen at all.
+function roleServesStudents(config) {
+  const role = normalizeRole(config);
+  return role === "kiosk" || role === "server-login" || role === "server-locked";
+}
+
+// True when the PC locks while a student session is running. This is the
+// "never traps the librarian" rule: a lock only ever applies to an active
+// session, and ends when the session ends.
+function roleLocksOnSession(config) {
+  const role = normalizeRole(config);
+  return role === "kiosk" || role === "server-login" || role === "server-locked";
+}
+
+// True when the PC could be locked down with no session running — i.e. it could
+// strand someone. Only a dedicated student station gets that treatment.
+function roleLocksIdle(config) {
+  const role = normalizeRole(config);
+  return role === "kiosk" || role === "server-locked";
+}
+
+// Roles that open the admin dashboard directly and never lock by default.
 function isUnlockedRole(config) {
-  if (!config) return true;
-  if (config.mode === "librarian") return true;
-  if (config.mode === "server") return !config.serveStudents;
-  return false;
+  const role = normalizeRole(config);
+  return role === "server" || role === "librarian";
+}
+
+// A server that students use still needs the admin dashboard reachable; the
+// in-page shield icon handles that. This flag lets the UI offer it explicitly.
+function roleNeedsAdminAccess(config) {
+  const role = normalizeRole(config);
+  return role === "server" || role === "server-login" || role === "librarian";
 }
 
 // The page the window should open for a given role.
@@ -149,7 +189,7 @@ function startPageFor(config) {
   if (isUnlockedRole(config)) {
     return `${config.serverUrl}/admin`;
   }
-  return `${config.serverUrl}/`;
+  return `${config.serverUrl}/`; // student login
 }
 
 // ─── "is the app set up yet?" ───────────────────────────────────────────────
@@ -354,8 +394,13 @@ module.exports = {
   saveConfig,
   setupComplete,
   startPageFor,
+  ROLES,
+  normalizeRole,
   isUnlockedRole,
-  roleCanServeStudents,
+  roleServesStudents,
+  roleLocksOnSession,
+  roleLocksIdle,
+  roleNeedsAdminAccess,
   serverList,
   resolveActiveServer,
   startDiscoveryBeacon,

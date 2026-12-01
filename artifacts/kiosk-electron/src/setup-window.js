@@ -18,17 +18,22 @@ const ROLES = [
   {
     id: "server",
     title: "Server (this PC)",
-    blurb: "Runs the database and the website, and advertises itself so other PCs find it.",
+    blurb: "Runs the database and the website. Librarians sign in to the dashboard; students do not use this PC.",
+  },
+  {
+    id: "server-login",
+    title: "Server + student login",
+    blurb: "Runs the database AND shows the student login screen. Locks only while a student is signed in; you keep normal access in between.",
   },
   {
     id: "kiosk",
     title: "Student kiosk",
-    blurb: "Locks the PC down and shows the student login screen.",
+    blurb: "A student station. Locks the PC down completely and starts with Windows.",
   },
   {
     id: "librarian",
     title: "Librarian only",
-    blurb: "Your own PC. Opens the admin dashboard, never locks.",
+    blurb: "Your own PC. Opens the admin dashboard and never locks.",
   },
 ];
 
@@ -117,18 +122,6 @@ function buildSetupHtml(prefill) {
 
   <div class="roles" id="roles"></div>
 
-  <div id="serverFields" class="hidden">
-    <label class="check">
-      <input type="checkbox" id="serveStudents">
-      <span>
-        <span class="t">Let students log in on this PC too</span>
-        <span class="b">Adds the student login screen alongside the admin dashboard.
-        Turn this on if this server also sits in the library. It keeps Ctrl+M as
-        the librarian's escape.</span>
-      </span>
-    </label>
-  </div>
-
   <div id="netFields" class="hidden">
     <div class="field">
       <label for="serverUrl">Server address</label>
@@ -165,8 +158,6 @@ function buildSetupHtml(prefill) {
 
   const rolesEl   = document.getElementById("roles");
   const netFields = document.getElementById("netFields");
-  const serverFields = document.getElementById("serverFields");
-  const serveStudentsEl = document.getElementById("serveStudents");
   const backupUrlsEl = document.getElementById("backupUrls");
   const backupStatus = document.getElementById("backupStatus");
   const urlInput  = document.getElementById("serverUrl");
@@ -203,9 +194,9 @@ function buildSetupHtml(prefill) {
     const radio = document.querySelector('.role[data-id="' + id + '"] input');
     if (radio) radio.checked = true;
 
+    // Anything that is not a database host needs to know where the server is.
     const needsNetwork = id === "kiosk" || id === "librarian";
     netFields.classList.toggle("hidden", !needsNetwork);
-    serverFields.classList.toggle("hidden", id !== "server");
     updateContinue();
     if (needsNetwork && !probedUrl && !urlInput.value.trim()) {
       autoScan();
@@ -214,11 +205,11 @@ function buildSetupHtml(prefill) {
 
   function updateContinue() {
     if (!selected) { goBtn.disabled = true; goHint.textContent = "Select a role to continue."; return; }
-    if (selected === "server") {
+    if (selected === "server" || selected === "server-login") {
       goBtn.disabled = false;
-      goHint.textContent = serveStudentsEl.checked
-        ? "This PC hosts the database and also shows the student login."
-        : "This PC hosts the database and the website.";
+      goHint.textContent = selected === "server"
+        ? "This PC hosts the database and the website."
+        : "This PC hosts the database and shows the student login.";
       return;
     }
     if (probing) { goBtn.disabled = true; goHint.textContent = "Checking the server address…"; return; }
@@ -337,12 +328,12 @@ function buildSetupHtml(prefill) {
     if (!selected) return;
     goBtn.disabled = true;
     goBtn.textContent = "Applying…";
+    const hostsDb = selected === "server" || selected === "server-login";
     const payload = {
       mode: selected,
-      serverUrl: selected === "server" ? "http://localhost:3000" : (probedUrl || normalizeClient(urlInput.value)),
-      serveStudents: selected === "server" ? serveStudentsEl.checked : false,
+      serverUrl: hostsDb ? "http://localhost:3000" : (probedUrl || normalizeClient(urlInput.value)),
     };
-    if (selected !== "server") {
+    if (!hostsDb) {
       const backups = parseBackups();
       const invalid = backups.filter(b => !normalizeClient(b));
       if (invalid.length) {
@@ -362,10 +353,7 @@ function buildSetupHtml(prefill) {
     // On success the main process closes this window and relaunches.
   });
 
-  serveStudentsEl.addEventListener("change", updateContinue);
-
   // Prefill from an earlier attempt or a server-ip.txt next to the installer.
-  if (PREFILL.serveStudents) serveStudentsEl.checked = true;
   if (PREFILL.serverUrls) backupUrlsEl.value = PREFILL.serverUrls.join("\\n");
   if (PREFILL.mode) selectRole(PREFILL.mode);
   if (PREFILL.serverUrl) urlInput.value = PREFILL.serverUrl;

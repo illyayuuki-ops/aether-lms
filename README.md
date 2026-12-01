@@ -131,11 +131,22 @@ login.
 **The same file is used on every PC** in every library — there is no per-site
 build. On first launch the app asks what that computer is for:
 
-| Role | What it does | Server address |
-| --- | --- | --- |
-| **Server (this PC)** | Hosts the API and database. Opens the admin dashboard. Never locks. Broadcasts itself on the LAN so client PCs find it. | always `localhost` |
-| **Student kiosk** | Locks the PC down, shows the student login, auto-starts on Windows login. | the server's LAN address |
-| **Librarian only** | That librarian's own PC. Opens the admin dashboard. Never locks, never auto-starts. | the server's LAN address |
+| Role | Student login | Admin dashboard | Locks | Server address |
+| --- | --- | --- | --- | --- |
+| **Server (this PC)** | no | yes | never | always `localhost` |
+| **Server + student login** | yes | yes (shield icon on the login screen) | only while a student session runs | always `localhost` |
+| **Student kiosk** | yes | no | yes, and starts with Windows | the server's LAN address |
+| **Librarian only** | no | yes | never | the server's LAN address |
+
+The two server roles host the API and database and broadcast themselves on the
+LAN so client PCs find them.
+
+**Server + student login** is the one to pick when the server PC also sits in
+the library. It locks *only* while a student is signed in, and releases the lock
+when the session ends — so it protects the station without ever stranding the
+librarian. A config written before this option existed (a server with
+`serveStudents: true`) is read as the older, fully locked behaviour rather than
+silently loosened on upgrade.
 
 The choice is stored in `%APPDATA%\Aether LMS Kiosk\config.json` and can be
 redone by deleting that folder and relaunching the app, or by pressing

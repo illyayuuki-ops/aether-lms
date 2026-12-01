@@ -9,7 +9,12 @@ const {
   saveConfig,
   setupComplete,
   startPageFor,
+  normalizeRole,
   isUnlockedRole,
+  roleServesStudents,
+  roleLocksOnSession,
+  roleLocksIdle,
+  roleNeedsAdminAccess,
   serverList,
   resolveActiveServer,
   normalizeUrl,
@@ -67,6 +72,21 @@ function currentRole() {
 // that also serves students locks like a kiosk).
 function roleIsUnlocked() {
   return isUnlockedRole(currentConfig());
+}
+
+// A server that also serves students may be locked *during a session* but must
+// never be locked while idle: locking an idle server PC strands the librarian
+// with no way in except Ctrl+M.
+// Roles that run the API and database on this PC, and so advertise themselves.
+function hostsServer(config) {
+  const role = normalizeRole(config);
+  return role === "server" || role === "server-login" || role === "server-locked";
+}
+
+function locksMayApply(sessionOnly) {
+  const config = currentConfig();
+  if (sessionOnly) return roleLocksOnSession(config);
+  return roleLocksIdle(config);
 }
 
 // The address currently in use. When failover is configured this is whichever
@@ -127,8 +147,9 @@ function applyKioskChrome() {
 
 function lock() {
   if (!mainWindow) return;
-  // A server or librarian PC must never be locked down by a stray kiosk event.
-  if (roleIsUnlocked()) return;
+  // Only a dedicated student station locks while idle. This is what stops a
+  // server that serves students from locking itself outside a session.
+  if (!locksMayApply(false)) return;
   isLocked = true;
   isSessionActive = false;
   isDesktopMode = false;
@@ -138,7 +159,7 @@ function lock() {
 
 function sessionActive() {
   if (!mainWindow) return;
-  if (roleIsUnlocked()) return;
+  if (!locksMayApply(true)) return;
   isSessionActive = true;
   isLocked = false;
   isDesktopMode = false;
@@ -492,7 +513,7 @@ ipcMain.on("kiosk:set-desktop-mode", (_e, enabled, sessionInfo) => {
 
 // Go to Desktop button
 ipcMain.on("kiosk:desktop-mode", (_e, sessionInfo) => {
-  if (roleIsUnlocked()) return;
+  if (!roleServesStudents(currentConfig())) return;
   enterDesktopMode(sessionInfo);
 });
 
@@ -521,13 +542,14 @@ ipcMain.handle("setup:discover", async () => {
 ipcMain.handle("setup:complete", async (_e, payload) => {
   try {
     const mode = payload && payload.mode;
-    if (!["server", "kiosk", "librarian"].includes(mode)) {
+    if (!["server", "server-login", "kiosk", "librarian"].includes(mode)) {
       return { ok: false, error: "Unknown role." };
     }
 
+    const hostsDb = mode === "server" || mode === "server-login";
     let serverUrl = "http://localhost:3000";
     let serverUrls = [];
-    if (mode !== "server") {
+    if (!hostsDb) {
       const normalized = normalizeUrl(payload.serverUrl);
       if (!normalized) return { ok: false, error: "Enter a valid server address." };
       // Re-verify before saving: a typo here means a student PC that can never
@@ -547,15 +569,14 @@ ipcMain.handle("setup:complete", async (_e, payload) => {
     }
 
     const previous = currentConfig();
-    const serveStudents = mode === "server" && Boolean(payload.serveStudents);
     saveConfig({
       mode,
       serverUrl,
       ...(serverUrls.length ? { serverUrls } : {}),
-      // A server that also serves students locks like a kiosk, so it needs the
-      // student login page and the same restart-on-login treatment.
-      ...(mode === "server" ? { serveStudents } : {}),
-      autoLaunch: mode === "kiosk" || serveStudents,
+      // A student station (and nothing else) starts with Windows. A server that
+      // also serves students deliberately does not: it is still a server, and
+      // hijacking the librarian's login screen would be unwelcome.
+      autoLaunch: mode === "kiosk",
       // Carry over any operator tweaks already present.
       ...(previous.disableGpu ? { disableGpu: true } : {}),
     });
@@ -627,14 +648,13 @@ app.whenReady().then(() => {
   // Server role: advertise this PC on the LAN so client installs find it
   // without anyone typing an IP address. This stays on even when the server
   // also serves students — it is still the box that owns the database.
-  if (config.mode === "server") {
+  if (hostsServer(config)) {
     discoveryBeacon = startDiscoveryBeacon();
   }
 
   // Auto-launch on login is wanted by kiosks, not by the server or a
   // librarian's own workstation.
-  const startsOnLogin = config.mode === "kiosk" ||
-    (config.mode === "server" && config.serveStudents);
+  const startsOnLogin = normalizeRole(config) === "kiosk" || roleLocksIdle(config);
   if (config.autoLaunch !== false && startsOnLogin) {
     app.setLoginItemSettings({
       openAtLogin: true,
