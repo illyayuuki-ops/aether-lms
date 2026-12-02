@@ -13,7 +13,11 @@ const {
   startPageFor,
   serverList,
   setupComplete,
-  roleCanServeStudents,
+  normalizeRole,
+  roleServesStudents,
+  roleLocksOnSession,
+  roleLocksIdle,
+  roleNeedsAdminAccess,
 } = require("../src/config");
 
 describe("normalizeUrl", () => {
@@ -38,25 +42,63 @@ describe("normalizeUrl", () => {
   });
 });
 
-describe("isUnlockedRole", () => {
-  it("never locks a librarian PC", () => {
-    assert.equal(isUnlockedRole({ mode: "librarian" }), true);
+describe("normalizeRole", () => {
+  it("accepts the four current roles", () => {
+    for (const mode of ["server", "server-login", "kiosk", "librarian"]) {
+      assert.equal(normalizeRole({ mode }), mode);
+    }
   });
 
-  it("locks a student kiosk", () => {
-    assert.equal(isUnlockedRole({ mode: "kiosk" }), false);
+  it("maps a legacy server+serveStudents config to the locked variant", () => {
+    // Configs written before the four options existed meant a fully locked
+    // server. Loosening that silently would change behaviour on upgrade.
+    assert.equal(normalizeRole({ mode: "server", serveStudents: true }), "server-locked");
   });
 
-  it("keeps a plain server unlocked", () => {
-    assert.equal(isUnlockedRole({ mode: "server" }), true);
+  it("returns null for an unconfigured PC or an unknown mode", () => {
+    assert.equal(normalizeRole({}), null);
+    assert.equal(normalizeRole({ mode: "nonsense" }), null);
+    assert.equal(normalizeRole(null), null);
+  });
+});
+
+describe("role capabilities", () => {
+  const matrix = {
+    //                    unlocked serves lockSession lockIdle admin
+    server:              [true,  false, false,      false,   true],
+    "server-login":      [false, true,  true,       false,   true],
+    kiosk:               [false, true,  true,       true,    false],
+    librarian:           [true,  false, false,      false,   true],
+  };
+
+  for (const [mode, expected] of Object.entries(matrix)) {
+    it(`${mode} has the documented capabilities`, () => {
+      const config = { mode };
+      assert.deepEqual(
+        [
+          isUnlockedRole(config),
+          roleServesStudents(config),
+          roleLocksOnSession(config),
+          roleLocksIdle(config),
+          roleNeedsAdminAccess(config),
+        ],
+        expected
+      );
+    });
+  }
+
+  it("never lets a server that serves students lock while idle", () => {
+    // This is the whole point of server-login: it locks during a session but
+    // must never lock an idle PC, because that strands the librarian.
+    const config = { mode: "server-login" };
+    assert.equal(roleLocksOnSession(config), true);
+    assert.equal(roleLocksIdle(config), false);
   });
 
-  it("locks a server that also serves students", () => {
-    // This is the case that would otherwise strand a librarian: the box locks
-    // itself when a student uses it, so Ctrl+M must remain the escape.
-    assert.equal(isUnlockedRole({ mode: "server", serveStudents: true }), false);
-    assert.equal(roleCanServeStudents({ mode: "server", serveStudents: true }), true);
-    assert.equal(roleCanServeStudents({ mode: "librarian", serveStudents: true }), false);
+  it("keeps the legacy locked-server behaviour locking while idle", () => {
+    const config = { mode: "server", serveStudents: true };
+    assert.equal(roleLocksIdle(config), true);
+    assert.equal(roleLocksOnSession(config), true);
   });
 });
 
@@ -70,6 +112,7 @@ describe("startPageFor", () => {
 
   it("sends locked roles to the student login", () => {
     assert.equal(startPageFor({ ...base, mode: "kiosk" }), "http://192.168.1.50:3000/");
+    assert.equal(startPageFor({ ...base, mode: "server-login" }), "http://192.168.1.50:3000/");
     assert.equal(
       startPageFor({ ...base, mode: "server", serveStudents: true }),
       "http://192.168.1.50:3000/"
@@ -115,5 +158,6 @@ describe("setupComplete", () => {
   it("is true once a role exists", () => {
     assert.equal(setupComplete({ mode: "kiosk" }), true);
     assert.equal(setupComplete({ mode: "server", serveStudents: true }), true);
+    assert.equal(setupComplete({ mode: "server-login" }), true);
   });
 });
