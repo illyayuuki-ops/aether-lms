@@ -359,9 +359,11 @@ export default function AnalyticsDashboard() {
 function AiInsightsWidget({ period, customYear, customMonth }: { period: "today" | "week" | "month" | "year" | "all"; customYear: number; customMonth: number }) {
   const [insights, setInsights] = useState<string | null>(null);
   const [loading, setLoading]   = useState(false);
+  const [error, setError]       = useState<string | null>(null);
 
   const generate = async () => {
     setLoading(true);
+    setError(null);
     try {
       const token = localStorage.getItem("admin_token");
       const params = new URLSearchParams();
@@ -374,9 +376,22 @@ function AiInsightsWidget({ period, customYear, customMonth }: { period: "today"
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       const data  = await resp.json();
-      setInsights(data.insights ?? "- No insights returned.");
+      if (!resp.ok) {
+        // The server distinguishes a wrong key, an unknown model and rate
+        // limiting. Showing "please try again" for all three hid the one thing
+        // the librarian could actually fix.
+        setError(data?.message ?? "The insights service returned an error.");
+        return;
+      }
+      const text = String(data.insights ?? "");
+      if (text.includes("ANTHROPIC_API_KEY")) {
+        // Not configured on this server — that is a setup state, not a failure.
+        setError("AI insights are not enabled on this server. Add ANTHROPIC_API_KEY to .env and restart.");
+        return;
+      }
+      setInsights(text || "- No insights returned.");
     } catch {
-      setInsights("- Failed to load insights. Please try again.");
+      setError("Could not reach the server. Check the connection and try again.");
     } finally {
       setLoading(false);
     }
@@ -419,9 +434,14 @@ function AiInsightsWidget({ period, customYear, customMonth }: { period: "today"
               </li>
             ))}
         </ul>
+      ) : error ? (
+        <div className="flex items-start gap-2 text-sm text-destructive">
+          <span className="mt-0.5 shrink-0">⚠</span>
+          <span>{error}</span>
+        </div>
       ) : (
         <p className="text-sm text-muted-foreground">
-          Click "Generate Insights" to get AI-powered analysis of this month's library usage patterns.
+          Click "Generate Insights" for AI-powered analysis of this period's library usage patterns.
         </p>
       )}
     </div>

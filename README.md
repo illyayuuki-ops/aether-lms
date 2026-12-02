@@ -65,7 +65,8 @@ See `.env.example` for the full list. The important ones:
 | `MASTER_ADMIN_USERNAME` / `MASTER_ADMIN_PASSWORD` | production | Initial super-admin, created once on an empty DB |
 | `SETUP_CODE` | no | Enables `POST /api/admin/auth/first-setup`; disabled when unset |
 | `CORS_ORIGINS` | no | Comma-separated allowlist; blank mirrors any origin |
-| `ANTHROPIC_API_KEY` | no | Enables the AI insights card on Analytics |
+| `ANTHROPIC_API_KEY` | no | Enables the AI insights card on Analytics. Needs outbound internet access from the server |
+| `ANTHROPIC_MODEL` | no | Model for AI insights. Defaults to `claude-haiku-4-5-20251001` — the date suffix is required |
 
 Node 22 or newer is required (`engines.node`), because `.env` loading uses
 Node's built-in `--env-file-if-exists` flag rather than a `dotenv` dependency.
@@ -95,6 +96,29 @@ powershell -ExecutionPolicy Bypass -File scripts\backup-db.ps1
 
 Writes a timestamped `pg_dump` to `$HOME\aether-lms-backups` (outside the
 repo, on purpose) and keeps the most recent 14.
+
+### AI insights (optional)
+
+The Analytics page has a **Generate Insights** card that asks Claude for a short
+written analysis of the period's usage. It is entirely optional; without a key
+the card says so and nothing else breaks.
+
+1. Get an API key from <https://console.anthropic.com>.
+2. Put it in `.env` as `ANTHROPIC_API_KEY=sk-ant-...`, then restart the API.
+3. The server needs outbound HTTPS to reach the API. On an isolated library LAN
+   this will fail, and no amount of configuration will fix it.
+
+Results are cached per period for 10 minutes, so repeated clicks are free. Each
+missed HTTP call costs a fraction of a cent at Haiku prices.
+
+Common errors and what they mean:
+
+| Message | Cause |
+| --- | --- |
+| "AI insights are not enabled on this server" | `ANTHROPIC_API_KEY` is unset |
+| "rejected the API key" | Key is wrong, revoked, or has no credit |
+| "configured AI model was not found" | `ANTHROPIC_MODEL` is wrong — check the date suffix |
+| "rate limited" | Too many calls; wait and retry |
 
 ### Copying the database to another server
 

@@ -168,6 +168,12 @@ router.get("/top-students", async (req, res) => {
 
 // ─── AI Insights ─────────────────────────────────────────────────────────────
 
+// Each generated insight is a paid API call, and librarians tend to click the
+// button repeatedly while looking at the same period. A short cache makes
+// refreshes free and instant without making the numbers feel stale.
+const AI_CACHE_TTL_MS = 10 * 60 * 1000;
+const aiInsightCache = new Map<string, { at: number; insights: string }>();
+
 router.get("/ai-insights", async (req, res) => {
   try {
     const period    = (req.query.period as string) ?? "month";
@@ -236,6 +242,13 @@ router.get("/ai-insights", async (req, res) => {
 - Most frequent student: ${topStudents[0]?.name ?? "N/A"} (${topStudents[0]?.count ?? 0} sessions)
 Focus on usage patterns and give one actionable recommendation for the librarian. Be concise and specific.`;
 
+    const cacheKey = `${period}:${year ?? ""}:${month ?? ""}`;
+    const cached = aiInsightCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < AI_CACHE_TTL_MS) {
+      res.json({ insights: cached.insights, period, cached: true });
+      return;
+    }
+
     // Check for API key
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) {
@@ -259,7 +272,11 @@ Focus on usage patterns and give one actionable recommendation for the librarian
           "anthropic-version": "2023-06-01",
         },
         body: JSON.stringify({
-          model:      "claude-haiku-4-5",
+          // Model IDs carry a date suffix. A bare "claude-haiku-4-5" is
+          // rejected by the API with a 404 model-not-found, which surfaced to
+          // the librarian as a generic "insights service returned an error".
+          // Overridable so a future model swap needs no code change.
+          model:      process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001",
           max_tokens: 400,
           messages:   [{ role: "user", content: prompt }],
         }),
@@ -274,6 +291,30 @@ Focus on usage patterns and give one actionable recommendation for the librarian
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       console.error("AI insights upstream error:", response.status, detail.slice(0, 500));
+      // 401/403 means the key is wrong or revoked; 404 means the model ID is
+      // unknown. Both are configuration problems the librarian can act on, so
+      // they get a specific message instead of "something went wrong".
+      if (response.status === 401 || response.status === 403) {
+        res.status(502).json({
+          error: "ai_auth",
+          message: "The AI service rejected the API key. Check ANTHROPIC_API_KEY on the server.",
+        });
+        return;
+      }
+      if (response.status === 404) {
+        res.status(502).json({
+          error: "ai_model",
+          message: "The configured AI model was not found. Check ANTHROPIC_MODEL.",
+        });
+        return;
+      }
+      if (response.status === 429) {
+        res.status(429).json({
+          error: "ai_rate_limit",
+          message: "The AI service is rate limited. Try again in a moment.",
+        });
+        return;
+      }
       res.status(502).json({ error: "ai_upstream_error", message: "The insights service returned an error." });
       return;
     }
@@ -281,6 +322,7 @@ Focus on usage patterns and give one actionable recommendation for the librarian
     const aiData = (await response.json()) as { content?: Array<{ text?: string }> };
     const text = aiData.content?.[0]?.text ?? "- No insights generated.";
 
+    aiInsightCache.set(cacheKey, { at: Date.now(), insights: text });
     res.json({ insights: text, period });
   } catch (err) {
     console.error("AI insights error:", err);
