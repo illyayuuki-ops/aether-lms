@@ -166,6 +166,146 @@ router.get("/top-students", async (req, res) => {
   }
 });
 
+// ─── Report ─────────────────────────────────────────────────────────────────
+// Everything a printed library report needs, in one response: totals, year
+// level, course-by-year, peak hours, daily trend, top students, busiest PCs.
+//
+// This exists because the report and the AI prompt kept needing the same
+// aggregations and drifting apart. One endpoint, one shape.
+
+router.get("/report", async (req, res) => {
+  try {
+    const period = (req.query.period as string) ?? "month";
+    const year = req.query.year ? parseInt(req.query.year as string, 10) : undefined;
+    const month = req.query.month ? parseInt(req.query.month as string, 10) : undefined;
+    const startDate = getStartDate(period, year, month);
+    const endDate = getEndDate(period, year, month);
+
+    const conditions = [gte(sessionsTable.loginTime, startDate)];
+    if (endDate) conditions.push(lte(sessionsTable.loginTime, endDate));
+    const condition = conditions.length > 1 ? and(...conditions) : conditions[0];
+
+    const [totals] = await db
+      .select({
+        sessions: count(),
+        uniqueStudents: sql<number>`count(distinct ${sessionsTable.studentId})::int`,
+        avgDuration: sql<number>`coalesce(round(avg(${sessionsTable.durationMinutes})), 0)::int`,
+        totalMinutes: sql<number>`coalesce(sum(${sessionsTable.durationMinutes}), 0)::int`,
+        activeNow: sql<number>`count(*) filter (where ${sessionsTable.isActive} = true)::int`,
+      })
+      .from(sessionsTable)
+      .where(condition);
+
+    // Year level — stored on every session but never reported before.
+    const yearLevelRows = await db
+      .select({ yearLevel: sessionsTable.yearLevel, sessions: count() })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sessionsTable.yearLevel)
+      .orderBy(sql`count(*) DESC`);
+
+    const byCourse = await db
+      .select({
+        degree: sessionsTable.degree,
+        sessions: count(),
+        uniqueStudents: sql<number>`count(distinct ${sessionsTable.studentId})::int`,
+        avgDuration: sql<number>`coalesce(round(avg(${sessionsTable.durationMinutes})), 0)::int`,
+      })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sessionsTable.degree)
+      .orderBy(sql`count(*) DESC`);
+
+    // Course x year: "who actually uses the library".
+    const byCourseYear = await db
+      .select({
+        degree: sessionsTable.degree,
+        yearLevel: sessionsTable.yearLevel,
+        sessions: count(),
+      })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sessionsTable.degree, sessionsTable.yearLevel)
+      .orderBy(sql`count(*) DESC`)
+      .limit(12);
+
+    const hourRows = await db
+      .select({
+        hour: sql<number>`EXTRACT(HOUR FROM ${sessionsTable.loginTime})::int`,
+        count: count(),
+      })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sql`EXTRACT(HOUR FROM ${sessionsTable.loginTime})`);
+
+    const peakHours = Array.from({ length: 24 }, (_, h) => ({
+      hour: h,
+      count: hourRows.find((r) => r.hour === h)?.count ?? 0,
+    }));
+
+    const dailyTrend = await db
+      .select({
+        date: sql<string>`DATE(${sessionsTable.loginTime})::text`,
+        sessions: count(),
+      })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sql`DATE(${sessionsTable.loginTime})`)
+      .orderBy(sql`DATE(${sessionsTable.loginTime})`);
+
+    // Named list. Names stay on this machine: the AI prompt deliberately uses
+    // counts only, so nothing identifying leaves the network (see /ai-insights).
+    const topStudents = await db
+      .select({
+        studentId: sessionsTable.studentId,
+        name: sessionsTable.name,
+        degree: sessionsTable.degree,
+        yearLevel: sessionsTable.yearLevel,
+        visits: count(),
+        avgDuration: sql<number>`coalesce(round(avg(${sessionsTable.durationMinutes})), 0)::int`,
+      })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(
+        sessionsTable.studentId,
+        sessionsTable.name,
+        sessionsTable.degree,
+        sessionsTable.yearLevel,
+      )
+      .orderBy(sql`count(*) DESC`)
+      .limit(20);
+
+    const busiestPcs = await db
+      .select({ pc: sessionsTable.computerNumber, sessions: count() })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sessionsTable.computerNumber)
+      .orderBy(sql`count(*) DESC`)
+      .limit(10);
+
+    res.json({
+      period,
+      year: year ?? null,
+      month: month ?? null,
+      startDate,
+      endDate: endDate ?? null,
+      totals,
+      yearLevels: yearLevelRows,
+      byCourse,
+      byCourseYear,
+      peakHours,
+      dailyTrend,
+      topStudents,
+      busiestPcs,
+      // Labelled on the report so a reader knows exactly what was counted.
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error("Report error:", err);
+    res.status(500).json({ error: "report_error", message: "Failed to build the report." });
+  }
+});
+
 // ─── AI Insights ─────────────────────────────────────────────────────────────
 
 // Each generated insight is a paid API call, and librarians tend to click the
@@ -222,25 +362,70 @@ router.get("/ai-insights", async (req, res) => {
       .orderBy(sql`count(*) DESC`)
       .limit(1);
 
-    const topStudents = await db
-      .select({ name: sessionsTable.name, count: count() })
+    // Year level and course x year: the two dimensions that were missing, and
+    // the ones a librarian actually reasons about.
+    const yearLevelStats = await db
+      .select({ yearLevel: sessionsTable.yearLevel, count: count() })
       .from(sessionsTable)
       .where(condition)
-      .groupBy(sessionsTable.name)
+      .groupBy(sessionsTable.yearLevel)
+      .orderBy(sql`count(*) DESC`);
+
+    const courseYearStats = await db
+      .select({ degree: sessionsTable.degree, yearLevel: sessionsTable.yearLevel, count: count() })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sessionsTable.degree, sessionsTable.yearLevel)
+      .orderBy(sql`count(*) DESC`)
+      .limit(5);
+
+    const busiestPcs = await db
+      .select({ pc: sessionsTable.computerNumber, count: count() })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sessionsTable.computerNumber)
+      .orderBy(sql`count(*) DESC`)
+      .limit(3);
+
+    // Only the count is used in the prompt — never the name.
+    const topVisitor = await db
+      .select({ count: count() })
+      .from(sessionsTable)
+      .where(condition)
+      .groupBy(sessionsTable.studentId)
       .orderBy(sql`count(*) DESC`)
       .limit(1);
 
+    const returnRate = await db
+      .select({
+        visitors:        sql<number>`count(distinct ${sessionsTable.studentId})::int`,
+        repeatVisitors:  sql<number>`count(*) filter (where ${sessionsTable.studentId} in (
+          select ${sessionsTable.studentId} from ${sessionsTable}
+          where ${sessionsTable.studentId} is not null
+          group by ${sessionsTable.studentId} having count(*) > 1
+        ))::int`,
+      })
+      .from(sessionsTable)
+      .where(condition);
+
     // Build prompt
-    const prompt = `You are a library usage analyst for a school library PC management system. Based on this data, give 3-4 concise bullet point insights (plain text, no markdown, no asterisks, each line starts with "- "):
+    // Names are deliberately NOT included. The report page shows real names to
+    // the librarian, but sending student names to a third-party API is a data
+    // protection question this feature does not need to take a side on: the
+    // analysis is just as good with "top visitor: 12 sessions".
+    const prompt = `You are a library usage analyst for a school library PC management system. Based on this data, give 4-5 concise bullet point insights (plain text, no markdown, no asterisks, each line starts with "- "):
 - Period: past ${period}
 - Total sessions: ${totalResult.count}
 - Currently active: ${activeResult.count}
 - Unique students: ${uniqueStudents.length}
 - Average session duration: ${Math.round(Number(avgResult.avg) || 0)} minutes
+- Usage by year level: ${yearLevelStats.map(y => `${y.yearLevel} year (${y.count} sessions)`).join(", ") || "No data"}
+- Top course/year groups: ${courseYearStats.map(c => `${c.degree} ${c.yearLevel}yr (${c.count})`).join(", ") || "No data"}
 - Top courses using PCs: ${degreeStats.map(d => `${d.degree} (${d.count} sessions)`).join(", ") || "No data"}
-- Busiest PC: PC ${pcStats[0]?.pc ?? "N/A"} (${pcStats[0]?.count ?? 0} sessions)
-- Most frequent student: ${topStudents[0]?.name ?? "N/A"} (${topStudents[0]?.count ?? 0} sessions)
-Focus on usage patterns and give one actionable recommendation for the librarian. Be concise and specific.`;
+- Busiest PCs: ${busiestPcs.map(p => `PC ${p.pc} (${p.count})`).join(", ") || "No data"}
+- Repeat visitors in period: ${returnRate[0]?.repeatVisitors ?? 0} of ${uniqueStudents.length}
+- Most active single visitor: ${topVisitor[0]?.count ?? 0} sessions
+Focus on usage patterns, note any year level or course that is under- or over-represented, and give one actionable recommendation for the librarian. Be concise and specific.`;
 
     const cacheKey = `${period}:${year ?? ""}:${month ?? ""}`;
     const cached = aiInsightCache.get(cacheKey);

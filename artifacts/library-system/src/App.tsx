@@ -13,6 +13,7 @@ import AdminStudents from "./pages/admin/students";
 import AdminAdmins from "./pages/admin/admins";
 import SettingsPage from "./pages/admin/settings";
 import AnalyticsPage from "./pages/admin/analytics";
+import ReportsPage from "./pages/admin/reports";
 import NotFound from "./pages/not-found";
 
 const queryClient = new QueryClient({
@@ -45,6 +46,7 @@ function Router() {
       <Route path="/admin/admins" component={() => <ProtectedRoute component={AdminAdmins} />} />
       <Route path="/admin/settings" component={() => <ProtectedRoute component={SettingsPage} />} />
       <Route path="/admin/analytics" component={() => <ProtectedRoute component={AnalyticsPage} />} />
+      <Route path="/admin/reports" component={() => <ProtectedRoute component={ReportsPage} />} />
 
       <Route component={NotFound} />
     </Switch>
