@@ -62,9 +62,21 @@ if ($DryRun) { Write-Host "Mode     : DRY RUN (nothing will be written)" -Foregr
 
 # --- Runner: one Node process, transactional per file ---
 $runner = @'
-import pg from "pg";
+import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
+
+// `pg` lives in lib/db, not at the workspace root, and pnpm does not hoist it.
+// Resolve it from there explicitly so the working directory does not matter.
+const localRequire = createRequire(join(process.argv[2], "package.json"));
+let pg;
+try {
+  pg = localRequire("pg");
+} catch (err) {
+  console.log("cannot load the 'pg' package from " + process.argv[2] + " (" + err.code + ")");
+  console.log("run `pnpm install` from the repo root first.");
+  process.exit(2);
+}
 
 const dryRun = process.argv[3] === "dry";
 const files = process.argv.slice(4);
@@ -148,9 +160,15 @@ $mode = if ($DryRun) { "dry" } else { "apply" }
 $paths = @($files | ForEach-Object { $_.FullName })
 
 $dbDir = Join-Path $root "lib\db"
-Push-Location $dbDir
+if (-not (Test-Path (Join-Path $dbDir "package.json"))) {
+    Write-Fail "lib/db is missing - run 'pnpm install' from the repo root first."
+    Remove-Item $tmpRunner -ErrorAction SilentlyContinue
+    exit 1
+}
+
+Push-Location $root
 try {
-    & node $tmpRunner $mode @paths
+    & node $tmpRunner $dbDir $mode @paths
     $code = $LASTEXITCODE
 } finally {
     Pop-Location

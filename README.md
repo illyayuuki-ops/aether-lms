@@ -108,6 +108,21 @@ never at a database name that might belong to another project.
 > do not show up in `git status`, that exception is what to check — CI also
 > fails when a journal entry has no matching `.sql` file.
 
+### Creating `.env`
+
+```powershell
+pnpm env:setup
+# or: .\scripts\setup-env.ps1
+```
+
+Writes `.env` with a cryptographically random `JWT_SECRET`, backs up any
+existing file, prompts for the admin password without echoing it, and validates
+the four required lines before exiting.
+
+Use this instead of editing `.env` by hand. Hand-editing repeatedly produced
+`DATABASE\_URL` (escaped underscore) and blank `JWT_SECRET=`, neither of which
+the server accepts.
+
 ### Checking a database before starting the server
 
 ```powershell
