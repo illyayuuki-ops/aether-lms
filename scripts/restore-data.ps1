@@ -1,4 +1,4 @@
-# restore-data.ps1 — copy an Aether LMS database to another Postgres server.
+# restore-data.ps1 - copy an Aether LMS database to another Postgres server.
 #
 # Use this to populate a NEW library's server with the existing library's data,
 # or to move a database between machines. It is safe to re-run: every step is
@@ -34,11 +34,24 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Temporary files created by this run (e.g. a BOM-stripped copy of the dump).
+$script:CleanupFiles = @()
+
 function Write-Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "    $msg" -ForegroundColor Green }
 function Write-Warn2($msg) { Write-Host "    $msg" -ForegroundColor Yellow }
+# Remove any temporary copies this run created. Called on every exit path.
+function Remove-TempFiles {
+    foreach ($f in $script:CleanupFiles) {
+        if ($f -and (Test-Path $f)) {
+            Remove-Item $f -ErrorAction SilentlyContinue
+        }
+    }
+    $script:CleanupFiles = @()
+}
 
-# ─── Locate the PostgreSQL tools ────────────────────────────────────────────
+
+# --- Locate the PostgreSQL tools ---
 function Find-PgTool([string]$name) {
     $cmd = Get-Command $name -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
@@ -64,15 +77,17 @@ if (-not $psql) {
     Write-Host "Could not find psql.exe." -ForegroundColor Red
     Write-Host "Install PostgreSQL from https://www.postgresql.org/download/windows/ " -ForegroundColor Red
     Write-Host "or add its bin folder to PATH, then run this again." -ForegroundColor Red
+    Remove-TempFiles
     exit 1
 }
 Write-Ok "psql    : $psql"
 Write-Ok "createdb: $createdb"
 
-# ─── Validate the dump ──────────────────────────────────────────────────────
+# --- Validate the dump ---
 Write-Step "Checking the dump file"
 if (-not (Test-Path $DumpFile)) {
     Write-Host "Dump file not found: $DumpFile" -ForegroundColor Red
+    Remove-TempFiles
     exit 1
 }
 $dumpItem = Get-Item $DumpFile
@@ -86,13 +101,42 @@ if ($head.Length -ge 2 -and $head[0] -eq 0xFF -and $head[1] -eq 0xFE) {
     Write-Host "This file is UTF-16 encoded and cannot be read by psql." -ForegroundColor Red
     Write-Host "Re-extract it with cmd instead of PowerShell redirection:" -ForegroundColor Yellow
     Write-Host '  cmd /c "git show <commit>:dump.sql > %USERPROFILE%\aether_lms_backup.sql"' -ForegroundColor Yellow
+    Remove-TempFiles
     exit 1
 }
-if ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) {
-    Write-Warn2 "File starts with a UTF-8 BOM; psql usually tolerates it, continuing."
+$hasBom = ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF)
+
+# Newer pg_dump versions bracket the file with \restrict / \unrestrict, a
+# security feature psql only understands from the matching major version on.
+# A pg_dump 18 file fed to psql 17 dies with:
+#     ERROR:  syntax error at or near "\"
+# psql has no "ignore unknown backslash command" switch, so the lines are
+# removed from the copy below.
+$text = [System.IO.File]::ReadAllText($DumpFile)
+$hasRestrict = $text -match '(?m)^\\restrict\s'
+$pgVersion = (& $psql --version) -replace '[^0-9.]', '' -split '\.' | Select-Object -First 1
+
+if ($hasBom -or $hasRestrict) {
+    if ($hasBom) {
+        Write-Warn2 "File starts with a UTF-8 BOM; psql treats it as part of the first statement."
+    }
+    if ($hasRestrict) {
+        Write-Warn2 ("Dump contains \restrict/\unrestrict (pg_dump 14+); psql here is $pgVersion.")
+    }
+    Write-Warn2 "Writing a cleaned temporary copy - the original file is not modified."
+
+    $clean = Join-Path $env:TEMP ("aether-restore-" + [guid]::NewGuid().ToString("N") + ".sql")
+    $body = $text
+    if ($hasBom) { $body = $body.TrimStart([char]0xFEFF) }
+    $body = [regex]::Replace($body, '(?m)^\\(?:un)?restrict\b.*\r?\n', '')
+
+    [System.IO.File]::WriteAllText($clean, $body, (New-Object System.Text.UTF8Encoding($false)))
+    $DumpFile = $clean
+    $script:CleanupFiles += $clean
+    Write-Ok "Using cleaned copy: $clean"
 }
 
-# ─── Connection environment ─────────────────────────────────────────────────
+# --- Connection environment ---
 $env:PGHOST = $DbHost
 $env:PGPORT = $DbPort
 $env:PGUSER = $DbUser
@@ -103,7 +147,7 @@ if ($env:PGPASSWORD) {
     Write-Host "    To skip the prompt for this session: `$env:PGPASSWORD = 'yourpassword'" -ForegroundColor DarkGray
 }
 
-# ─── Does the target database already exist? ────────────────────────────────
+# --- Does the target database already exist? ---
 Write-Step "Looking for database '$TargetDb'"
 $exists = & $psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$TargetDb'" 2>$null
 $dbExists = ($exists -eq "1")
@@ -121,6 +165,7 @@ if ($dbExists) {
             Write-Host ""
             Write-Host "Database '$TargetDb' already contains $studentCount students." -ForegroundColor Yellow
             Write-Host "Re-run with -Force to replace its contents, or pick another -TargetDb." -ForegroundColor Yellow
+            Remove-TempFiles
             exit 1
         }
         Write-Warn2 "-Force given: existing data will be replaced."
@@ -134,12 +179,13 @@ if ($dbExists) {
     }
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Could not create the database." -ForegroundColor Red
+        Remove-TempFiles
         exit 1
     }
     Write-Ok "Created."
 }
 
-# ─── Restore ────────────────────────────────────────────────────────────────
+# --- Restore ---
 Write-Step "Restoring the dump into '$TargetDb'"
 Write-Host "    This can take a minute for a large library." -ForegroundColor DarkGray
 
@@ -151,14 +197,15 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Restore failed (psql exit $LASTEXITCODE)." -ForegroundColor Red
     Write-Host "If every table already exists, the target already had this schema." -ForegroundColor Yellow
     Write-Host "Re-run with -Force to replace it, or use a fresh -TargetDb name." -ForegroundColor Yellow
+    Remove-TempFiles
     exit 1
 }
 Write-Ok "Restore finished."
 
-# ─── Schema changes made after the dump was taken ───────────────────────────
+# --- Schema changes made after the dump was taken ---
 # The dump predates these. They are all IF NOT EXISTS / idempotent, so running
 # them on an already-current database is a no-op. Same statements used on the
-# school server — see README "Database".
+# school server - see README "Database".
 Write-Step "Applying schema updates newer than the dump"
 
 $schemaFixes = @"
@@ -196,12 +243,13 @@ $tmpSql = Join-Path $env:TEMP "aether-schema-fixes.sql"
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Schema update failed (psql exit $LASTEXITCODE)." -ForegroundColor Red
     Remove-Item $tmpSql -ErrorAction SilentlyContinue
+    Remove-TempFiles
     exit 1
 }
 Remove-Item $tmpSql -ErrorAction SilentlyContinue
 Write-Ok "Schema is current."
 
-# ─── Verify ─────────────────────────────────────────────────────────────────
+# --- Verify ---
 Write-Step "Verifying"
 $verify = @"
 SELECT 'students      ' || count(*) FROM students
@@ -214,6 +262,7 @@ UNION ALL SELECT 'pc_settings   ' || count(*) FROM pc_settings;
 & $psql --dbname $TargetDb -c $verify
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Verification query failed." -ForegroundColor Red
+    Remove-TempFiles
     exit 1
 }
 
@@ -230,3 +279,5 @@ Write-Host ""
 Write-Host "Done. Database '$TargetDb' is ready." -ForegroundColor Green
 Write-Host "Start the app with DATABASE_URL pointing at it:" -ForegroundColor Gray
 Write-Host "  postgresql://${DbUser}:PASSWORD@${DbHost}:${DbPort}/$TargetDb" -ForegroundColor Gray
+
+Remove-TempFiles
