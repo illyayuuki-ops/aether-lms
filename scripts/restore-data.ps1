@@ -50,6 +50,39 @@ function Remove-TempFiles {
     $script:CleanupFiles = @()
 }
 
+# Run a native command and return its exit code, without letting stderr kill
+# the script.
+#
+# PowerShell 5.1 turns a native command's stderr output into a
+# NativeCommandError record. With $ErrorActionPreference = 'Stop' that record
+# is a TERMINATING error, so the script dies even when the caller fully expects
+# the command to fail. `2>$null` does not help - the redirection happens after
+# the error record is created.
+#
+# That is why probing `SELECT count(*) FROM students` on a database where the
+# table does not exist used to abort the whole restore instead of being treated
+# as "empty database". Relaxing the preference inside this function is the only
+# reliable fix.
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Command,
+        [switch]$Quiet
+    )
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($Quiet) {
+            $output = & $Command 2>$null
+        } else {
+            $output = & $Command 2>&1
+        }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    return [pscustomobject]@{ ExitCode = $code; Output = @($output) }
+}
+
 
 # --- Locate the PostgreSQL tools ---
 function Find-PgTool([string]$name) {
@@ -114,7 +147,8 @@ $hasBom = ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and
 # removed from the copy below.
 $text = [System.IO.File]::ReadAllText($DumpFile)
 $hasRestrict = $text -match '(?m)^\\restrict\s'
-$pgVersion = (& $psql --version) -replace '[^0-9.]', '' -split '\.' | Select-Object -First 1
+$versionResult = Invoke-Native -Quiet { & $psql --version }
+$pgVersion = ($versionResult.Output -join ' ') -replace '[^0-9.]', '' -split '\.' | Select-Object -First 1
 
 if ($hasBom -or $hasRestrict) {
     if ($hasBom) {
@@ -149,17 +183,18 @@ if ($env:PGPASSWORD) {
 
 # --- Does the target database already exist? ---
 Write-Step "Looking for database '$TargetDb'"
-$exists = & $psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$TargetDb'" 2>$null
-$dbExists = ($exists -eq "1")
+$probe = Invoke-Native -Quiet { & $psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$TargetDb'" }
+$dbExists = (($probe.Output | Out-String).Trim() -eq "1")
 
 if ($dbExists) {
     Write-Ok "Database exists."
-    $studentCount = (& $psql -d $TargetDb -tAc "SELECT count(*) FROM students" 2>$null)
-    if ($LASTEXITCODE -ne 0) {
-        # Table missing => the database exists but is empty/uninitialised.
+    # A missing `students` table is an EXPECTED outcome here: it means the
+    # database exists but has never been initialised. This must not be fatal.
+    $countProbe = Invoke-Native -Quiet { & $psql -d $TargetDb -tAc "SELECT count(*) FROM students" }
+    $studentCount = ($countProbe.Output | Out-String).Trim()
+    if ($countProbe.ExitCode -ne 0 -or $studentCount -notmatch '^[0-9]+$') {
         $studentCount = "0"
     }
-    $studentCount = ($studentCount | Out-String).Trim()
     if ($studentCount -and [int]$studentCount -gt 0) {
         if (-not $Force) {
             Write-Host ""
@@ -173,11 +208,11 @@ if ($dbExists) {
 } else {
     Write-Step "Creating database '$TargetDb'"
     if ($createdb) {
-        & $createdb $TargetDb
+        $createResult = Invoke-Native { & $createdb $TargetDb }
     } else {
-        & $psql -c "CREATE DATABASE `"$TargetDb`""
+        $createResult = Invoke-Native { & $psql -c "CREATE DATABASE `"$TargetDb`"" }
     }
-    if ($LASTEXITCODE -ne 0) {
+    if ($createResult.ExitCode -ne 0) {
         Write-Host "Could not create the database." -ForegroundColor Red
         Remove-TempFiles
         exit 1
@@ -191,10 +226,11 @@ Write-Host "    This can take a minute for a large library." -ForegroundColor Da
 
 # ON_ERROR_STOP makes psql fail loudly instead of continuing past a broken
 # statement and leaving a half-restored database.
-& $psql --dbname $TargetDb --file $DumpFile --set ON_ERROR_STOP=on --quiet
-if ($LASTEXITCODE -ne 0) {
+$restoreResult = Invoke-Native { & $psql --dbname $TargetDb --file $DumpFile --set ON_ERROR_STOP=on --quiet }
+foreach ($line in $restoreResult.Output) { Write-Host "    $line" -ForegroundColor DarkGray }
+if ($restoreResult.ExitCode -ne 0) {
     Write-Host ""
-    Write-Host "Restore failed (psql exit $LASTEXITCODE)." -ForegroundColor Red
+    Write-Host "Restore failed (psql exit $($restoreResult.ExitCode))." -ForegroundColor Red
     Write-Host "If every table already exists, the target already had this schema." -ForegroundColor Yellow
     Write-Host "Re-run with -Force to replace it, or use a fresh -TargetDb name." -ForegroundColor Yellow
     Remove-TempFiles
@@ -239,9 +275,10 @@ $tmpSql = Join-Path $env:TEMP "aether-schema-fixes.sql"
 # Write as UTF-8 without BOM so psql does not choke on the first statement.
 [System.IO.File]::WriteAllText($tmpSql, $schemaFixes, (New-Object System.Text.UTF8Encoding($false)))
 
-& $psql --dbname $TargetDb --file $tmpSql --set ON_ERROR_STOP=on --quiet
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Schema update failed (psql exit $LASTEXITCODE)." -ForegroundColor Red
+$fixResult = Invoke-Native { & $psql --dbname $TargetDb --file $tmpSql --set ON_ERROR_STOP=on --quiet }
+foreach ($line in $fixResult.Output) { Write-Host "    $line" -ForegroundColor DarkGray }
+if ($fixResult.ExitCode -ne 0) {
+    Write-Host "Schema update failed (psql exit $($fixResult.ExitCode))." -ForegroundColor Red
     Remove-Item $tmpSql -ErrorAction SilentlyContinue
     Remove-TempFiles
     exit 1
@@ -259,8 +296,9 @@ UNION ALL SELECT 'active now    ' || count(*) FROM sessions WHERE is_active = tr
 UNION ALL SELECT 'pc_settings   ' || count(*) FROM pc_settings;
 "@
 
-& $psql --dbname $TargetDb -c $verify
-if ($LASTEXITCODE -ne 0) {
+$verifyResult = Invoke-Native { & $psql --dbname $TargetDb -c $verify }
+foreach ($line in $verifyResult.Output) { Write-Host $line }
+if ($verifyResult.ExitCode -ne 0) {
     Write-Host "Verification query failed." -ForegroundColor Red
     Remove-TempFiles
     exit 1
@@ -268,7 +306,8 @@ if ($LASTEXITCODE -ne 0) {
 
 # The app must never ship with leftover active sessions: a student would find
 # a PC already "in use" by someone who left long ago.
-$active = (& $psql -d $TargetDb -tAc "SELECT count(*) FROM sessions WHERE is_active = true" | Out-String).Trim()
+$activeProbe = Invoke-Native -Quiet { & $psql -d $TargetDb -tAc "SELECT count(*) FROM sessions WHERE is_active = true" }
+$active = ($activeProbe.Output | Out-String).Trim()
 if ($active -and [int]$active -gt 0) {
     Write-Warn2 "$active session(s) are still marked active in the copy."
     Write-Warn2 "The server closes stale ones at startup, but if a student sees"
