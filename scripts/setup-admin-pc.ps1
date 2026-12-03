@@ -52,12 +52,30 @@ if (-not (Test-Path $envFile)) {
     exit 1
 }
 
-$envText = Get-Content $envFile -Raw
-if ($envText -notmatch '(?m)^\s*DATABASE_URL\s*=\s*\S+') {
+# Parse .env into name/value pairs rather than regex-matching the whole text.
+#
+# Two traps avoided here:
+#   - `\s` matches newlines, so '(?m)^\s*KEY\s*=\s*\S+' happily matches a
+#     BLANK "KEY=" and then satisfies itself with the next line's first token.
+#     A blank DATABASE_URL= therefore validated as present.
+#   - '...$' does not match before a CRLF, so an anchored check rejects every
+#     line of a file with Windows line endings.
+$envLines = Get-Content $envFile
+if ($envLines -is [string]) { $envLines = @($envLines) }
+$envValues = @{}
+foreach ($line in $envLines) {
+    if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+        $envValues[$matches[1]] = $matches[2].Trim().Trim('"').Trim("'")
+    }
+}
+$dbUrlValue = if ($envValues.ContainsKey('DATABASE_URL')) { $envValues['DATABASE_URL'] } else { '' }
+$jwtValue   = if ($envValues.ContainsKey('JWT_SECRET'))   { $envValues['JWT_SECRET'] }   else { '' }
+
+if (-not $dbUrlValue) {
     Write-Host "  .env has no DATABASE_URL - edit $envFile first." -ForegroundColor Red
     exit 1
 }
-if ($envText -notmatch '(?m)^\s*JWT_SECRET\s*=\s*\S{32,}') {
+if ($jwtValue.Length -lt 32) {
     Write-Host ""
     Write-Host "  .env has no JWT_SECRET of 32+ characters." -ForegroundColor Red
     Write-Host ""
@@ -73,10 +91,10 @@ if ($envText -notmatch '(?m)^\s*JWT_SECRET\s*=\s*\S{32,}') {
 # The API runs with NODE_ENV=production (start-server.ps1 forces it when unset),
 # and seedMasterAdmin() throws in that mode when these are absent. Catch it here
 # rather than as a stack trace inside a hidden Task Scheduler window.
-$nodeEnv = if ($envText -match '(?m)^\s*NODE_ENV\s*=\s*(\S+)') { $matches[1].Trim() } else { "production" }
+$nodeEnv = if ($envValues.ContainsKey('NODE_ENV') -and $envValues['NODE_ENV']) { $envValues['NODE_ENV'] } else { "production" }
 if ($nodeEnv -eq "production") {
-    $hasUser = $envText -match '(?m)^\s*MASTER_ADMIN_USERNAME\s*=\s*\S+'
-    $hasPass = $envText -match '(?m)^\s*MASTER_ADMIN_PASSWORD\s*=\s*\S+'
+    $hasUser = $envValues.ContainsKey('MASTER_ADMIN_USERNAME') -and $envValues['MASTER_ADMIN_USERNAME']
+    $hasPass = $envValues.ContainsKey('MASTER_ADMIN_PASSWORD') -and $envValues['MASTER_ADMIN_PASSWORD']
     if (-not $hasUser -or -not $hasPass) {
         Write-Host ""
         Write-Host "  .env runs in production but is missing the first-admin credentials." -ForegroundColor Red
