@@ -21,7 +21,8 @@
     "db:push": "pnpm --dir lib/db run push",
     "db:seed": "pnpm --dir lib/db run seed",
     "db:apply": "powershell -ExecutionPolicy Bypass -File scripts/apply-migrations.ps1",
-    "db:check": "powershell -ExecutionPolicy Bypass -File scripts/apply-migrations.ps1 -DryRun"
+    "db:check": "powershell -ExecutionPolicy Bypass -File scripts/apply-migrations.ps1 -DryRun",
+    "db:verify": "powershell -ExecutionPolicy Bypass -File scripts/verify-database.ps1"
   },
   "private": true,
   "devDependencies": {

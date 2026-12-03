@@ -108,6 +108,21 @@ never at a database name that might belong to another project.
 > do not show up in `git status`, that exception is what to check — CI also
 > fails when a journal entry has no matching `.sql` file.
 
+### Checking a database before starting the server
+
+```powershell
+pnpm db:verify
+# or: .\scripts\verify-database.ps1
+```
+
+Read-only. Confirms the four tables exist, prints row counts, checks that
+`admins.secret_code` and the session unique indexes are present, and warns when
+the database contains tables that do not belong to Aether LMS.
+
+That last check matters because admin login selects **every** column of
+`admins`. A database missing `secret_code` accepts the TCP connection and then
+fails at login with a 500, which is easy to misread as a password problem.
+
 ### Backups
 
 ```powershell
