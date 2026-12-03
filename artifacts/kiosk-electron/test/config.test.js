@@ -18,6 +18,7 @@ const {
   roleLocksOnSession,
   roleLocksIdle,
   roleNeedsAdminAccess,
+  loadConfig,
 } = require("../src/config");
 
 describe("normalizeUrl", () => {
@@ -159,5 +160,55 @@ describe("setupComplete", () => {
     assert.equal(setupComplete({ mode: "kiosk" }), true);
     assert.equal(setupComplete({ mode: "server", serveStudents: true }), true);
     assert.equal(setupComplete({ mode: "server-login" }), true);
+  });
+});
+
+// ─── Build-time role baking ─────────────────────────────────────────────────
+// scripts/build-kiosk.js writes mode + serverUrl into config.default.json so a
+// role-specific installer needs no setup screen. If loadConfig() ever stopped
+// honouring that file, every student PC would silently fall back to the setup
+// wizard at rollout time - the exact failure this suite exists to prevent.
+describe("baked config (build-time role)", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const DEFAULT_FILE = path.join(__dirname, "..", "config.default.json");
+
+  function withBaked(baked, fn) {
+    const original = fs.readFileSync(DEFAULT_FILE, "utf8");
+    try {
+      fs.writeFileSync(DEFAULT_FILE, JSON.stringify(baked));
+      fn();
+    } finally {
+      fs.writeFileSync(DEFAULT_FILE, original);
+    }
+  }
+
+  it("a baked kiosk skips setup and opens the student login", () => {
+    withBaked({ mode: "kiosk", serverUrl: "http://192.168.1.135:3000", autoLaunch: true }, () => {
+      const cfg = loadConfig();
+      assert.equal(cfg.mode, "kiosk");
+      assert.equal(cfg.serverUrl, "http://192.168.1.135:3000");
+      assert.equal(setupComplete(cfg), true, "must not show the setup screen");
+      assert.equal(startPageFor(cfg), "http://192.168.1.135:3000/");
+      assert.equal(roleLocksIdle(cfg), true);
+    });
+  });
+
+  it("a baked librarian opens the dashboard on the remote server", () => {
+    withBaked({ mode: "librarian", serverUrl: "http://192.168.1.135:3000", autoLaunch: true }, () => {
+      const cfg = loadConfig();
+      assert.equal(setupComplete(cfg), true);
+      assert.equal(startPageFor(cfg), "http://192.168.1.135:3000/admin");
+      assert.equal(roleLocksIdle(cfg), false);
+    });
+  });
+
+  it("a baked server is always localhost regardless of the stored address", () => {
+    withBaked({ mode: "server", serverUrl: "http://10.0.0.9:3000", autoLaunch: true }, () => {
+      const cfg = loadConfig();
+      assert.equal(cfg.serverUrl, "http://localhost:3000");
+      assert.equal(startPageFor(cfg), "http://localhost:3000/admin");
+      assert.equal(roleLocksIdle(cfg), false);
+    });
   });
 });
