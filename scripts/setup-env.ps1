@@ -60,18 +60,52 @@ if ($JwtSecret.Length -lt 32) {
 }
 
 # --- Admin ----------------------------------------------------------------
-if (-not $AdminPassword) {
+function Read-AdminPassword {
     # Read without echoing so the password is not left in the console buffer.
     $secure = Read-Host "  Password for admin account '$AdminUsername'" -AsSecureString
     $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
     try {
-        $AdminPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
     } finally {
         [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     }
 }
+
+# State the rule before asking, not after. Re-ask instead of exiting: a typo
+# should not send the operator back to the start of the script.
+Write-Host ""
+Write-Host "  Choose a password for the admin account." -ForegroundColor White
+Write-Host "  Rules: at least 8 characters. 12+ is recommended." -ForegroundColor DarkGray
+Write-Host "  Only used if the database has no admin account yet." -ForegroundColor DarkGray
+Write-Host ""
+
+if (-not $AdminPassword) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $typed = Read-AdminPassword
+        if ($typed -and $typed.Length -ge 8) {
+            $AdminPassword = $typed
+            break
+        }
+        $got = if ($typed) { $typed.Length } else { 0 }
+        if ($attempt -lt 3) {
+            Write-Host "  That was $got character(s); 8 or more are required. Try again." -ForegroundColor Yellow
+            Write-Host ""
+        }
+    }
+}
+
 if (-not $AdminPassword -or $AdminPassword.Length -lt 8) {
-    Write-Host "  Admin password must be at least 8 characters." -ForegroundColor Red
+    $got = if ($AdminPassword) { $AdminPassword.Length } else { 0 }
+    Write-Host ""
+    Write-Host "  No password of 8+ characters was entered (after 3 attempts)." -ForegroundColor Red
+    Write-Host "  Nothing was written; your existing .env is unchanged." -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  Re-run and type a longer password:" -ForegroundColor Yellow
+    Write-Host "    pnpm env:setup" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  Or pass one directly:" -ForegroundColor Yellow
+    Write-Host "    .\scripts\setup-env.ps1 -AdminPassword 'your-8-plus-char-password'" -ForegroundColor Yellow
+    Write-Host ""
     exit 1
 }
 
