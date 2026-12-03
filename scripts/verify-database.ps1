@@ -20,17 +20,30 @@ function Write-Ok($m)   { Write-Host "  OK    $m" -ForegroundColor Green }
 function Write-Bad($m)  { Write-Host "  FAIL  $m" -ForegroundColor Red }
 function Write-Note($m) { Write-Host "        $m" -ForegroundColor DarkGray }
 
-# Fall back to .env in the repo root, same as the server does.
-if (-not $DatabaseUrl) {
-    $envFile = Join-Path $root ".env"
-    if (Test-Path $envFile) {
-        foreach ($line in Get-Content $envFile) {
-            if ($line -match '^\s*DATABASE_URL\s*=\s*(\S+)\s*$') {
-                $DatabaseUrl = $matches[1].Trim('"').Trim("'")
-                break
-            }
+# Resolve DATABASE_URL from the repo .env FIRST.
+#
+# Not "if the environment variable is missing": PowerShell keeps variables
+# across a session, so a DATABASE_URL exported earlier (for a restore, or by a
+# previous start-server run) stays set and silently wins. That masked the real
+# target and pointed the check at an unrelated database.
+$envFile = Join-Path $root ".env"
+$fromEnvFile = $null
+if (Test-Path $envFile) {
+    foreach ($line in Get-Content $envFile) {
+        if ($line -match '^\s*DATABASE_URL\s*=\s*(.+?)\s*$') {
+            $fromEnvFile = $matches[1].Trim().Trim('"').Trim("'")
+            break
         }
     }
+}
+if ($fromEnvFile) {
+    if ($DatabaseUrl -and $DatabaseUrl -ne $fromEnvFile) {
+        Write-Host "  note: .env overrides the DATABASE_URL in this session's environment." -ForegroundColor DarkGray
+    }
+    $DatabaseUrl = $fromEnvFile
+    Write-Host "  source: $envFile" -ForegroundColor DarkGray
+} elseif ($DatabaseUrl) {
+    Write-Host "  source: environment variable" -ForegroundColor DarkGray
 }
 
 if (-not $DatabaseUrl) {
@@ -45,7 +58,26 @@ Write-Host "Database: $($DatabaseUrl -replace ':[^:@/]+@', ':***@')"
 Write-Host ""
 
 $check = @'
-import pg from "pg";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+
+// `pg` is a dependency of lib/db, not of the workspace root, and pnpm does not
+// hoist it. Resolve it explicitly so this script works from any directory
+// instead of depending on where node was launched.
+const dbDir = process.argv[2];
+const localRequire = createRequire(join(dbDir, "package.json"));
+
+let pg;
+try {
+  pg = localRequire("pg");
+} catch (err) {
+  console.log(JSON.stringify({
+    error:
+      "cannot load the 'pg' package from " + dbDir + " - run `pnpm install` first (" +
+      err.code + ")",
+  }));
+  process.exit(2);
+}
 
 const EXPECTED = ["students", "admins", "sessions", "pc_settings"];
 const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
@@ -98,9 +130,15 @@ $tmp = Join-Path $env:TEMP ("aether-verify-" + [guid]::NewGuid().ToString("N") +
 [System.IO.File]::WriteAllText($tmp, $check, (New-Object System.Text.UTF8Encoding($false)))
 
 $dbDir = Join-Path $root "lib\db"
-Push-Location $dbDir
+if (-not (Test-Path (Join-Path $dbDir "package.json"))) {
+    Write-Bad "lib/db is missing - run 'pnpm install' from the repo root first."
+    Remove-Item $tmp -ErrorAction SilentlyContinue
+    exit 1
+}
+
+Push-Location $root
 try {
-    $raw = & node $tmp 2>&1
+    $raw = & node $tmp $dbDir 2>&1
     $code = $LASTEXITCODE
 } finally {
     Pop-Location
