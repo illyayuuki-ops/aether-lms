@@ -55,6 +55,23 @@ if (-not $env:NODE_ENV) { $env:NODE_ENV = "production" }
 if (-not $env:PORT)     { $env:PORT = "3000" }
 if (-not $env:HOST)     { $env:HOST = "0.0.0.0" }
 
+# seedMasterAdmin() in the API throws in production when MASTER_ADMIN_* is
+# absent, and start() then exits 1. Failing here instead means the operator
+# gets a specific, actionable message rather than a stack trace 3 seconds into
+# a Task Scheduler run with no visible console.
+if ($env:NODE_ENV -eq "production") {
+    if (-not $env:MASTER_ADMIN_USERNAME -or -not $env:MASTER_ADMIN_PASSWORD) {
+        Write-Err ""
+        Write-Err "NODE_ENV is production, so MASTER_ADMIN_USERNAME and"
+        Write-Err "MASTER_ADMIN_PASSWORD must both be set in $envFile."
+        Write-Err ""
+        Write-Err "These create the first admin account on a database that has none."
+        Write-Err "If an admin already exists they are ignored and never overwritten."
+        Write-Err ""
+        exit 1
+    }
+}
+
 # --- Banner (password masked) ---
 $maskedUrl = $env:DATABASE_URL -replace ':[^:@/]+@', ':***@'
 Write-Host ""

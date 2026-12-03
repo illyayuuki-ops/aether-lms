@@ -58,9 +58,40 @@ if ($envText -notmatch '(?m)^\s*DATABASE_URL\s*=\s*\S+') {
     exit 1
 }
 if ($envText -notmatch '(?m)^\s*JWT_SECRET\s*=\s*\S{32,}') {
-    Write-Host "  .env has no JWT_SECRET (32+ chars) - edit $envFile first." -ForegroundColor Red
+    Write-Host ""
+    Write-Host "  .env has no JWT_SECRET of 32+ characters." -ForegroundColor Red
+    Write-Host ""
+    Write-Host "  This signs admin login tokens. Generate one and paste it into .env:" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "    [Convert]::ToHexString((1..32 | ForEach-Object { Get-Random -Max 256 })).ToLower()" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  Then set the line:  JWT_SECRET=<the 64 characters>" -ForegroundColor Yellow
+    Write-Host ""
     exit 1
 }
+
+# The API runs with NODE_ENV=production (start-server.ps1 forces it when unset),
+# and seedMasterAdmin() throws in that mode when these are absent. Catch it here
+# rather than as a stack trace inside a hidden Task Scheduler window.
+$nodeEnv = if ($envText -match '(?m)^\s*NODE_ENV\s*=\s*(\S+)') { $matches[1].Trim() } else { "production" }
+if ($nodeEnv -eq "production") {
+    $hasUser = $envText -match '(?m)^\s*MASTER_ADMIN_USERNAME\s*=\s*\S+'
+    $hasPass = $envText -match '(?m)^\s*MASTER_ADMIN_PASSWORD\s*=\s*\S+'
+    if (-not $hasUser -or -not $hasPass) {
+        Write-Host ""
+        Write-Host "  .env runs in production but is missing the first-admin credentials." -ForegroundColor Red
+        Write-Host ""
+        Write-Host "  Add both:" -ForegroundColor Yellow
+        Write-Host "    MASTER_ADMIN_USERNAME=admin" -ForegroundColor Yellow
+        Write-Host "    MASTER_ADMIN_PASSWORD=<a password of 8+ characters>" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  These are used once, to create the first admin on an empty database." -ForegroundColor Gray
+        Write-Host "  If an admin already exists they are ignored, never overwritten." -ForegroundColor Gray
+        Write-Host ""
+        exit 1
+    }
+}
+
 Write-Ok ".env looks configured."
 
 # --- 1. Install deps + build (web -> copy-public -> api). Skips kiosk .exe. -
