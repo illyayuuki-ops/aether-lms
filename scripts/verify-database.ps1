@@ -30,9 +30,12 @@ $envFile = Join-Path $root ".env"
 $fromEnvFile = $null
 if (Test-Path $envFile) {
     foreach ($line in Get-Content $envFile) {
-        if ($line -match '^\s*DATABASE_URL\s*=\s*(.+?)\s*$') {
-            $fromEnvFile = $matches[1].Trim().Trim('"').Trim("'")
-            break
+        # Take everything after the first '='. `\s*$` would also accept a
+        # blank DATABASE_URL=, and '\s' spans newlines, so a value could leak
+        # in from the following line.
+        if ($line -match '^\s*DATABASE_URL\s*=(.*)$') {
+            $candidate = $matches[1].Trim().Trim('"').Trim("'")
+            if ($candidate) { $fromEnvFile = $candidate; break }
         }
     }
 }

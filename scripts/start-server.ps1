@@ -17,10 +17,13 @@ function Write-Err($msg) { Write-Host $msg -ForegroundColor Red }
 $envFile = Join-Path $root ".env"
 if (Test-Path $envFile) {
     Get-Content $envFile | ForEach-Object {
-        if ($_ -match '^\s*([^#=]+)=(.*)$') {
+        $line = $_.TrimStart([char]0xFEFF)
+        if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
             $name = $matches[1].Trim()
             $value = $matches[2].Trim().Trim('"').Trim("'")
-            [System.Environment]::SetEnvironmentVariable($name, $value, "Process")
+            if ($value) {
+                [System.Environment]::SetEnvironmentVariable($name, $value, "Process")
+            }
         }
     }
     Write-Host "Loaded $envFile"

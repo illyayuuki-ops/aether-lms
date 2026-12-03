@@ -134,9 +134,14 @@ ANTHROPIC_MODEL=claude-haiku-4-5-20251001
 LOG_LEVEL=info
 "@
 
-# ASCII, no BOM. PowerShell 5.1 writes UTF-16 for `>` and adds a BOM with
-# Set-Content -Encoding UTF8; both break naive .env parsers downstream.
-[System.IO.File]::WriteAllText($envFile, $content, (New-Object System.Text.UTF8Encoding($false)))
+# ASCII, no BOM, CRLF line endings.
+#
+# - PowerShell 5.1 writes UTF-16 for `>` and adds a BOM for
+#   Set-Content -Encoding UTF8; both break naive .env parsers.
+# - CRLF because this file is hand-edited in Notepad on Windows, and a lone LF
+#   shows up as one long unbroken line. The loaders split on either ending.
+$normalized = ($content -replace "`r`n", "`n") -replace "`n", "`r`n"
+[System.IO.File]::WriteAllText($envFile, $normalized, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host ""
 Write-Ok "Wrote $envFile"
@@ -146,12 +151,22 @@ Write-Note "JWT      : $($JwtSecret.Substring(0,8))... ($($JwtSecret.Length) cha
 Write-Host ""
 
 # --- Immediate validation, same rules the server enforces ------------------
+#
+# The file is stored with CRLF line endings (the Windows convention, and what
+# makes it readable in Notepad). In .NET regex, `$` matches only before a
+# trailing \n, NOT before \r\n, and `\s` does include \r - so a naive
+# '(?m)^KEY=\S+$' check rejects every single line of a file written with CRLF.
+# That is what made this report "4 line(s) failed" against a file it had just
+# written correctly.
+#
+# Match against \r?$ and treat \r as a separator rather than ordinary
+# whitespace.
 $errors = 0
 $text = Get-Content $envFile -Raw
-if ($text -notmatch '(?m)^DATABASE_URL=\S+$') { Write-Host "  DATABASE_URL line looks wrong." -ForegroundColor Red; $errors++ }
-if ($text -notmatch '(?m)^JWT_SECRET=\S{32,}$') { Write-Host "  JWT_SECRET line looks wrong." -ForegroundColor Red; $errors++ }
-if ($text -notmatch '(?m)^MASTER_ADMIN_USERNAME=\S+$') { Write-Host "  MASTER_ADMIN_USERNAME line looks wrong." -ForegroundColor Red; $errors++ }
-if ($text -notmatch '(?m)^MASTER_ADMIN_PASSWORD=\S+$') { Write-Host "  MASTER_ADMIN_PASSWORD line looks wrong." -ForegroundColor Red; $errors++ }
+if ($text -notmatch '(?m)^DATABASE_URL=[^\r\n]+\r?$') { Write-Host "  DATABASE_URL line looks wrong." -ForegroundColor Red; $errors++ }
+if ($text -notmatch '(?m)^JWT_SECRET=[^\r\n]{32,}\r?$') { Write-Host "  JWT_SECRET line looks wrong (needs 32+ characters)." -ForegroundColor Red; $errors++ }
+if ($text -notmatch '(?m)^MASTER_ADMIN_USERNAME=[^\r\n]+\r?$') { Write-Host "  MASTER_ADMIN_USERNAME line looks wrong." -ForegroundColor Red; $errors++ }
+if ($text -notmatch '(?m)^MASTER_ADMIN_PASSWORD=[^\r\n]+\r?$') { Write-Host "  MASTER_ADMIN_PASSWORD line looks wrong." -ForegroundColor Red; $errors++ }
 
 if ($errors -gt 0) {
     Write-Host "  $errors line(s) failed validation." -ForegroundColor Red
