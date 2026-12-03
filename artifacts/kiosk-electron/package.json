@@ -9,7 +9,10 @@
     "start": "electron .",
     "build": "electron-builder --win --x64",
     "build:dir": "electron-builder --win --x64 --dir",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "build:student": "node scripts/build-kiosk.js --role kiosk",
+    "build:server": "node scripts/build-kiosk.js --role server",
+    "build:librarian": "node scripts/build-kiosk.js --role librarian"
   },
   "build": {
     "appId": "com.aether.lms.kiosk",
