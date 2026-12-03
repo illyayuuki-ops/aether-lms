@@ -27,8 +27,8 @@ pnpm install
 cp .env.example .env          # then fill in DATABASE_URL + JWT_SECRET
 
 # 3. Create the schema and (optionally) sample data
-pnpm db:migrate               # preferred: applies committed SQL migrations
-# pnpm db:push                # alternative: push schema directly (dev only)
+pnpm db:apply                 # applied tracked migrations (safe to re-run)
+# pnpm db:push                # alternative: push schema directly (EMPTY db only)
 pnpm db:seed                  # imports scripts/fixtures/students-sample.sql
 
 # 4. Run API (:3000) and web (:5173, proxying /api → :3000)
@@ -77,11 +77,31 @@ Node's built-in `--env-file-if-exists` flag rather than a `dotenv` dependency.
 
 ```bash
 pnpm db:generate   # write a new SQL migration from schema changes
-pnpm db:migrate    # apply pending migrations
+pnpm db:apply      # apply pending migrations (tracked, idempotent, safe)
+pnpm db:check      # show what would be applied, change nothing
 ```
 
-Commit the generated files in `lib/db/drizzle/`. Do **not** use `db:push`
-against a database that holds real data.
+Commit the generated files in `lib/db/drizzle/`.
+
+### `db:apply` vs `db:migrate` vs `db:push`
+
+| Command | Safe on live data | Use when |
+| --- | --- | --- |
+| `pnpm db:apply` | **yes** | Always, for an existing database |
+| `pnpm db:migrate` | mostly | A database whose Drizzle history is intact |
+| `pnpm db:push` | **no** | A brand-new empty database only |
+
+`db:apply` runs `scripts/apply-migrations.ps1`, which executes each
+`lib/db/drizzle/*.sql` once, in filename order, inside a transaction, and records
+it in an `aether_migrations` table. Re-running is a no-op. Unlike
+`drizzle-kit migrate` it does not require the database to already have Drizzle's
+own history table, which is what makes it usable on a database restored from a
+`pg_dump`.
+
+`db:push` makes the database match the schema - **including dropping columns it
+does not recognise.** Never point it at a database that holds real data, and
+never at a database name that might belong to another project.
+
 
 > `.gitignore` blocks `*.sql` to keep database dumps out of the repo, with an
 > explicit exception for `lib/db/drizzle/*.sql`. If you add migrations and they
@@ -119,6 +139,19 @@ Common errors and what they mean:
 | "rejected the API key" | Key is wrong, revoked, or has no credit |
 | "configured AI model was not found" | `ANTHROPIC_MODEL` is wrong — check the date suffix |
 | "rate limited" | Too many calls; wait and retry |
+
+### Database naming
+
+Use a name that belongs to this project and nothing else. `aether_lms` is the
+historical default but is **not** reserved: on a shared school machine it may
+already hold a different system. Two things assume a dedicated name:
+
+- `scripts/setup-database.ps1` refuses to touch a database whose tables it does
+  not recognise, and otherwise only applies migrations.
+- `scripts/start-server.ps1` has no fallback `DATABASE_URL`; it reads `.env`
+  and exits if the value is missing.
+
+Prefer something unambiguous such as `aether_lms_db` for a new install.
 
 ### Copying the database to another server
 

@@ -1,42 +1,85 @@
-﻿# Aether LMS - Start the server on the ADMIN PC
+# Aether LMS - Start the server on the ADMIN PC
 # This runs the API + website. All kiosk PCs connect to this machine.
+#
+# Configuration comes from the .env file in the REPO ROOT - the same file
+# `pnpm --dir artifacts/api-server start` loads via --env-file-if-exists.
+# There is deliberately NO hardcoded DATABASE_URL fallback: a wrong default
+# silently points the app at whatever database happens to exist under that
+# name, which on a shared dev machine is often a different project entirely.
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# Load .env from api-server if present
-$envFile = Join-Path $root "artifacts\api-server\.env"
+function Write-Err($msg) { Write-Host $msg -ForegroundColor Red }
+
+# --- Load .env from the repo root ---
+$envFile = Join-Path $root ".env"
 if (Test-Path $envFile) {
     Get-Content $envFile | ForEach-Object {
         if ($_ -match '^\s*([^#=]+)=(.*)$') {
-            [System.Environment]::SetEnvironmentVariable($matches[1].Trim(), $matches[2].Trim(), "Process")
+            $name = $matches[1].Trim()
+            $value = $matches[2].Trim().Trim('"').Trim("'")
+            [System.Environment]::SetEnvironmentVariable($name, $value, "Process")
         }
     }
+    Write-Host "Loaded $envFile"
+} else {
+    Write-Host "No .env found at $envFile" -ForegroundColor Yellow
+    Write-Host "Create one from .env.example before starting the server." -ForegroundColor Yellow
 }
 
+# --- Validate configuration ---
 if (-not $env:DATABASE_URL) {
-    $env:DATABASE_URL = "postgresql://postgres:030306@localhost:5432/aether_lms"
+    Write-Err ""
+    Write-Err "DATABASE_URL is not set."
+    Write-Err ""
+    Write-Err "Add it to $envFile, for example:"
+    Write-Err "  DATABASE_URL=postgresql://postgres:PASSWORD@localhost:5432/aether_lms_db"
+    Write-Err ""
+    Write-Err "Refusing to start with a guessed database name."
+    exit 1
 }
 
-$env:NODE_ENV = "production"
-$env:PORT = "3000"
-$env:HOST = "0.0.0.0"
+if (-not $env:JWT_SECRET -or $env:JWT_SECRET.Length -lt 32) {
+    Write-Err ""
+    Write-Err "JWT_SECRET is missing or shorter than 32 characters."
+    Write-Err "Generate one with:"
+    Write-Err "  [Convert]::ToHexString((1..32 | ForEach-Object { Get-Random -Max 256 })).ToLower()"
+    Write-Err ""
+    exit 1
+}
 
+# NODE_ENV defaults to production; the app requires MASTER_ADMIN_* in that mode.
+if (-not $env:NODE_ENV) { $env:NODE_ENV = "production" }
+if (-not $env:PORT)     { $env:PORT = "3000" }
+if (-not $env:HOST)     { $env:HOST = "0.0.0.0" }
+
+# --- Banner (password masked) ---
+$maskedUrl = $env:DATABASE_URL -replace ':[^:@/]+@', ':***@'
 Write-Host ""
 Write-Host "=== Aether LMS Server ===" -ForegroundColor Cyan
-Write-Host "Database: $($env:DATABASE_URL -replace ':[^:@]+@', ':***@')"
-Write-Host "Listening: http://0.0.0.0:3000  (all network PCs can connect)"
+Write-Host "Database : $maskedUrl"
+Write-Host "Mode     : $env:NODE_ENV"
+Write-Host "Listening: http://0.0.0.0:$env:PORT  (all network PCs can connect)"
 Write-Host ""
-Write-Host "Librarian panel: http://localhost:3000/admin/login"
+Write-Host "Librarian panel: http://localhost:$env:PORT/admin/login"
+Write-Host ""
 Write-Host "Press Ctrl+C to stop"
 Write-Host ""
 
-# Build if dist doesn't exist
+# --- Build if the bundle is missing ---
 $distIndex = Join-Path $root "artifacts\api-server\dist\index.mjs"
 if (-not (Test-Path $distIndex)) {
-    Write-Host "Building server first..." -ForegroundColor Yellow
-    pnpm --dir artifacts/api-server run build
+    Write-Host "Server bundle missing - building first..." -ForegroundColor Yellow
+    pnpm run build:server
+    if (-not (Test-Path $distIndex)) {
+        Write-Err "Build did not produce $distIndex"
+        exit 1
+    }
 }
 
-node "$root\artifacts\api-server\dist\index.mjs"
+# --- Start ---
+# --env-file-if-exists keeps the Node process itself consistent with the
+# values loaded above, even when this script is launched by Task Scheduler.
+node --env-file-if-exists="$envFile" --enable-source-maps "$distIndex"
