@@ -79,6 +79,39 @@ function normalizeUrl(raw) {
   }
 }
 
+// Locate electron-builder's CLI entry point.
+//
+// Checked in order of reliability:
+//   1. Resolve the package's declared "bin" via Node resolution - the most
+//      exact answer and independent of where pnpm put the store.
+//   2. The well-known relative path inside the package.
+//   3. The pnpm/npm shim in node_modules/.bin (used only as a path here, never
+//      executed through a shell).
+function resolveElectronBuilderCli() {
+  const candidates = [];
+
+  try {
+    const pkgJson = require.resolve("electron-builder/package.json", { paths: [ROOT] });
+    const pkg = JSON.parse(fs.readFileSync(pkgJson, "utf8"));
+    const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin && pkg.bin["electron-builder"];
+    if (bin) candidates.push(path.join(path.dirname(pkgJson), bin));
+  } catch { /* not resolvable from here; try the paths below */ }
+
+  candidates.push(path.join(ROOT, "node_modules", "electron-builder", "cli.js"));
+  candidates.push(path.join(ROOT, "node_modules", "electron-builder", "out", "cli", "cli.js"));
+
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+
+  fail(
+    "Could not find electron-builder.\n\n" +
+      "  Run this first, from the repository root:\n" +
+      "    pnpm install --no-frozen-lockfile\n\n" +
+      "  Looked for:\n    " + candidates.join("\n    ")
+  );
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
 
@@ -156,21 +189,31 @@ function main() {
       "utf8"
     );
 
-    const extraArgs = [
-      "electron-builder",
+    // Run electron-builder's CLI through node directly, with NO shell.
+    //
+    // The product name contains spaces ("Aether LMS Kiosk Student"). With
+    // shell:true - which spawnSync needs on Windows to find "npx" - Node joins
+    // the argument array into a single command string, and those spaces split
+    // it apart again. electron-builder then sees four arguments and exits with
+    // "Unknown arguments: LMS, Kiosk, Student".
+    //
+    // Invoking the CLI entry point with node avoids the shell, so every
+    // argument stays one argv element no matter what it contains.
+    const cliPath = resolveElectronBuilderCli();
+    const cliArgs = [
+      cliPath,
       "--win",
       "--x64",
       "--config.productName=" + productName,
     ];
     if (args.outDir) {
-      extraArgs.push("--config.directories.output=" + args.outDir);
+      cliArgs.push("--config.directories.output=" + args.outDir);
     }
 
     console.log("  Building installer...");
-    const result = spawnSync("npx", extraArgs, {
+    const result = spawnSync(process.execPath, cliArgs, {
       cwd: ROOT,
       stdio: "inherit",
-      shell: process.platform === "win32",
     });
     exitCode = result.status == null ? 1 : result.status;
   } finally {
