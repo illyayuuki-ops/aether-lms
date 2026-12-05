@@ -159,6 +159,33 @@ function main() {
 
   const productName = `${baseName} ${suffix}`;
 
+  // Safety net: the tracked config.default.json must be a NEUTRAL default with
+  // no "mode" key. If it is not, a previous build left a baked value behind
+  // and every future build inherits it. This actually happened - a stray
+  // "mode": "server" was committed, which would have silently turned every
+  // student installer into a server build.
+  if (fs.existsSync(CONFIG_DEFAULT)) {
+    try {
+      const tracked = JSON.parse(fs.readFileSync(CONFIG_DEFAULT, "utf8"));
+      if (tracked && typeof tracked === "object" && "mode" in tracked) {
+        fail(
+          "config.default.json has a baked role (" + tracked.mode + ") and should be neutral.\n\n" +
+            "  Restore it before building:\n" +
+            "    git checkout -- artifacts/kiosk-electron/config.default.json\n"
+        );
+      }
+    } catch (err) {
+      fail("config.default.json is not valid JSON: " + err.message);
+    }
+  } else {
+    // Never present is also wrong: the app reads it as its fallback.
+    fail(
+      "config.default.json is missing.\n\n" +
+        "  Restore it:\n" +
+        "    git checkout -- artifacts/kiosk-electron/config.default.json\n"
+    );
+  }
+
   const config = {
     mode: args.role,
     serverUrl: args.role === "server" ? "http://localhost:3000" : serverUrl,
@@ -220,6 +247,16 @@ function main() {
     // Always restore the tracked default, even if the build threw.
     if (original !== null) {
       fs.writeFileSync(CONFIG_DEFAULT, original, "utf8");
+      // Prove it: a silent failure here poisons every later build.
+      try {
+        const after = fs.readFileSync(CONFIG_DEFAULT, "utf8");
+        if (after !== original) {
+          console.error(
+            "\n  WARNING: config.default.json did not restore cleanly.\n" +
+              "  Run: git checkout -- artifacts/kiosk-electron/config.default.json\n"
+          );
+        }
+      } catch { /* nothing more we can do */ }
     } else {
       try { fs.unlinkSync(CONFIG_DEFAULT); } catch { }
     }
