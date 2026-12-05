@@ -14,6 +14,9 @@ const {
   serverList,
   setupComplete,
   normalizeRole,
+  adoptDiscoveredServer,
+  startDiscoveryBeacon,
+  listenForServers,
   roleServesStudents,
   roleLocksOnSession,
   roleLocksIdle,
@@ -210,5 +213,112 @@ describe("baked config (build-time role)", () => {
       assert.equal(startPageFor(cfg), "http://localhost:3000/admin");
       assert.equal(roleLocksIdle(cfg), false);
     });
+  });
+});
+
+// ─── Boot-time discovery ────────────────────────────────────────────────────
+// A role-baked installer carries one hardcoded server address. If the server's
+// IP changes, discovery is the only thing that recovers the PC without a
+// rebuild, so it is worth testing against real sockets rather than mocks.
+//
+// The beacon advertises DEFAULT_HTTP_PORT (3000), so these tests serve a fake
+// API on exactly that port.
+const DISCOVERY_HTTP_PORT = 3000;
+
+async function withFakeApi(fn) {
+  const http = require("node:http");
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ database: "aether_lms" }));
+  });
+  await new Promise((resolve) => server.listen(DISCOVERY_HTTP_PORT, "0.0.0.0", resolve));
+  try {
+    return await fn();
+  } finally {
+    server.close();
+  }
+}
+
+describe("boot-time discovery", () => {
+  it("server role never scans", async () => {
+    const adopted = await adoptDiscoveredServer(
+      { mode: "server", serverUrl: "http://10.255.255.1:3000" },
+      { scanMs: 100, probeMs: 100 }
+    );
+    assert.equal(adopted, null);
+  });
+
+  it("returns null when no server answers", async () => {
+    const adopted = await adoptDiscoveredServer(
+      { mode: "kiosk", serverUrl: "http://10.255.255.1:3000" },
+      { scanMs: 300, probeMs: 200 }
+    );
+    assert.equal(adopted, null);
+  });
+
+  it("a healthy install returns immediately instead of scanning", async () => {
+    await withFakeApi(async () => {
+      const started = Date.now();
+      const adopted = await adoptDiscoveredServer(
+        { mode: "kiosk", serverUrl: `http://127.0.0.1:${DISCOVERY_HTTP_PORT}` },
+        { scanMs: 4000, probeMs: 500 }
+      );
+      const elapsed = Date.now() - started;
+      assert.equal(adopted, null, "a reachable address must not be replaced");
+      // Regression guard: probeServer used to leave a keep-alive socket open,
+      // which pinched this to the full scanMs timeout.
+      assert.ok(elapsed < 1500, `expected a fast return, took ${elapsed}ms`);
+    });
+  });
+
+  it("adopts a live server when the baked address is dead", async () => {
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aether-discovery-"));
+    const previous = process.env.APPDATA;
+    process.env.APPDATA = tmp;
+    const beacon = startDiscoveryBeacon();
+    assert.ok(beacon, "beacon should start");
+    try {
+      await withFakeApi(async () => {
+        const adopted = await adoptDiscoveredServer(
+          { mode: "kiosk", serverUrl: "http://192.0.2.99:3000" },
+          { scanMs: 2000, probeMs: 500 }
+        );
+        assert.ok(adopted, "should adopt the server that answered");
+        assert.match(adopted, new RegExp(`:${DISCOVERY_HTTP_PORT}$`));
+
+        // Persisted so the NEXT boot needs no scan at all.
+        const onDisk = JSON.parse(
+          fs.readFileSync(path.join(tmp, "Aether LMS Kiosk", "config.json"), "utf8")
+        );
+        assert.equal(onDisk.serverUrl, adopted);
+        assert.equal(onDisk.mode, "kiosk", "the role is preserved");
+        assert.equal(
+          onDisk.bakedServerUrl,
+          "http://192.0.2.99:3000",
+          "the build-time address is remembered for diagnostics"
+        );
+      });
+    } finally {
+      process.env.APPDATA = previous;
+      beacon.stop();
+    }
+  });
+
+  it("does not adopt a beacon that is not a working API", async () => {
+    const beacon = startDiscoveryBeacon();
+    assert.ok(beacon);
+    try {
+      // Beacon replies, but nothing serves /api/healthz.
+      const adopted = await adoptDiscoveredServer(
+        { mode: "kiosk", serverUrl: "http://192.0.2.99:3000" },
+        { scanMs: 1500, probeMs: 300 }
+      );
+      assert.equal(adopted, null, "a discovery reply alone is not enough");
+    } finally {
+      beacon.stop();
+    }
   });
 });

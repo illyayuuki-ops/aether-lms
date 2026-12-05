@@ -211,6 +211,37 @@ function setupComplete(config) {
 // access points, and cannot be exercised in tests. The probe is also sent to
 // loopback so server and client on one machine still pair up.
 
+// Broadcast addresses to probe.
+//
+// 255.255.255.255 is the obvious one and the least reliable: Windows often
+// drops it, many switches and every Wi-Fi access point rate-limit or filter
+// it, and a PC with multiple adapters may pick the wrong one to send on.
+// Directed subnet broadcasts (192.168.1.255) are delivered far more often,
+// and sending to every interface's own broadcast means a PC with both Wi-Fi
+// and Ethernet reaches both networks.
+function discoveryTargets() {
+  const targets = new Set(["255.255.255.255"]);
+  try {
+    const nets = os.networkInterfaces();
+    for (const name of Object.keys(nets)) {
+      for (const net of nets[name] || []) {
+        if (net.family !== "IPv4" && net.family !== 4) continue;
+        if (net.internal) continue;                       // loopback
+        if (!net.address || !net.netmask) continue;
+        const addr = net.address.split(".").map(Number);
+        const mask = net.netmask.split(".").map(Number);
+        if (addr.length !== 4 || mask.length !== 4) continue;
+        if (addr.some(Number.isNaN) || mask.some(Number.isNaN)) continue;
+        const bcast = addr.map((octet, i) => (octet & mask[i]) | (~mask[i] & 255));
+        targets.add(bcast.join("."));
+      }
+    }
+  } catch { /* no usable interfaces — the global broadcast is still tried */ }
+  // Loopback last: a server on this same PC.
+  targets.add("127.0.0.1");
+  return Array.from(targets);
+}
+
 function discoveryProbe(replyPort) {
   return Buffer.from(JSON.stringify({
     magic: DISCOVERY_MAGIC,
@@ -301,7 +332,7 @@ function listenForServers(durationMs = 4000) {
       try { replyPort = socket.address().port; } catch { }
       try { socket.setBroadcast(true); } catch { }
       const probe = discoveryProbe(replyPort);
-      const targets = ["255.255.255.255", "127.0.0.1"];
+      const targets = discoveryTargets();
       for (const host of targets) {
         try {
           socket.send(probe, 0, probe.length, DISCOVERY_PORT, host, () => { });
@@ -354,6 +385,86 @@ async function resolveActiveServer(config, timeoutMs = 2500) {
   return null;
 }
 
+// ─── Boot-time server discovery ─────────────────────────────────────────────
+// A role-baked installer carries ONE server address compiled in at build time.
+// That is what makes double-click-to-working possible, but it also means a
+// DHCP change, a re-addressed server, or a build pointed at yesterday's IP
+// leaves every kiosk showing "cannot connect" with no way to recover.
+//
+// So: if the baked address does not answer, scan the LAN. Whatever server
+// replies is used for this run AND written back to config.json, so the next
+// boot starts from the right address with no scan at all.
+//
+// Deliberately conservative:
+//   - Only runs when the configured address is unreachable. A working install
+//     never pays the 4-second scan.
+//   - Never runs for a server-role PC: it IS the server, its address is
+//     localhost by definition, and scanning would be meaningless.
+//   - Gives up silently and returns null if nothing answers, so the caller
+//     falls back to the existing "cannot connect" page.
+//
+// Returns the URL it adopted, or null if nothing changed.
+
+async function adoptDiscoveredServer(config, options = {}) {
+  const { scanMs = 4000, probeMs = 2500, timeoutMs } = options;
+
+  // A server PC hosts the app. Discovery is for clients.
+  const role = normalizeRole(config);
+  if (role === "server" || role === "server-login" || role === "server-locked") {
+    return null;
+  }
+
+  // If the configured address already answers, there is nothing to fix.
+  const configured = config && config.serverUrl ? normalizeUrl(config.serverUrl) : null;
+  if (configured) {
+    const reachable = await probeServer(configured, probeMs);
+    if (reachable.ok) return null;
+  }
+
+  // Ask the LAN. listenForServers() resolves with an empty array on failure.
+  let candidates = [];
+  try {
+    candidates = await listenForServers(scanMs);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+
+  // Prefer private-range addresses over link-local, and de-duplicate. A reply
+  // from 127.0.0.1 means the server is on THIS pc, which is only right for a
+  // server install — but it may also be a stray probe echo, so it sorts last.
+  const rank = (url) => {
+    try {
+      const host = new URL(url).hostname;
+      if (host === "127.0.0.1" || host === "localhost") return 2;
+      if (host.startsWith("169.254.")) return 3;
+      return 0;
+    } catch { return 1; }
+  };
+  const ordered = candidates
+    .map((c) => normalizeUrl(c && c.url))
+    .filter(Boolean)
+    .sort((a, b) => rank(a) - rank(b));
+
+  // Confirm each candidate is really our API before adopting it. A random
+  // device answering on the discovery port must not become the server.
+  for (const url of ordered) {
+    const result = await probeServer(url, probeMs);
+    if (result.ok) {
+      if (config && url !== configured) {
+        const updated = { ...config, serverUrl: url };
+        // Remember the address we were built with, so a later run can tell
+        // that this PC has moved off its baked address.
+        if (configured && !updated.bakedServerUrl) updated.bakedServerUrl = configured;
+        try { saveConfig(updated); } catch { /* read-only profile: still use it */ }
+      }
+      return url;
+    }
+  }
+
+  return null;
+}
+
 // ─── Reachability probe ─────────────────────────────────────────────────────
 // setup uses this to bounce a half-typed address back before saving.
 function probeServer(url, timeoutMs = 2500) {
@@ -361,7 +472,11 @@ function probeServer(url, timeoutMs = 2500) {
     const normalized = normalizeUrl(url);
     if (!normalized) { resolve({ ok: false, reason: "invalid" }); return; }
 
-    const req = http.get(`${normalized}/api/healthz`, { timeout: timeoutMs }, (res) => {
+    // agent:false is load-bearing. Since Node 19 http.get() keeps connections
+    // alive by default, so the socket stays open after the response ends and
+    // the process (or the ephemeral server in tests) never fully goes idle.
+    // The health probe is a one-shot request: it must not leave a socket open.
+    const req = http.get(`${normalized}/api/healthz`, { timeout: timeoutMs, agent: false }, (res) => {
       let body = "";
       res.on("data", (chunk) => { body += chunk; });
       res.on("end", () => {
@@ -403,6 +518,7 @@ module.exports = {
   roleNeedsAdminAccess,
   serverList,
   resolveActiveServer,
+  adoptDiscoveredServer,
   startDiscoveryBeacon,
   listenForServers,
   probeServer,
