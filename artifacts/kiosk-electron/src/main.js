@@ -17,6 +17,7 @@ const {
   roleNeedsAdminAccess,
   serverList,
   resolveActiveServer,
+  adoptDiscoveredServer,
   normalizeUrl,
   probeServer,
   listenForServers,
@@ -97,16 +98,37 @@ function currentServerUrl() {
   return activeServerUrl || currentConfig().serverUrl;
 }
 
-// Tries every configured address once and remembers the first that answers.
-// With one configured server this is a single probe.
+// Picks the address this run should talk to.
+//
+// Two mechanisms, in order:
+//   1. Failover across an explicitly configured list (serverUrls).
+//   2. LAN discovery, when the configured address does not answer at all.
+//      A baked installer carries one hardcoded address; if the server's IP
+//      changed, discovery is the only way the PC recovers without a rebuild.
+//      adoptDiscoveredServer() also writes the new address to config.json, so
+//      this costs 4 seconds on the first boot after a change and nothing on
+//      every boot after that.
 async function resolveActiveServerAsync() {
   const config = currentConfig();
-  if (serverList(config).length < 2) return;
   try {
-    const url = await resolveActiveServer(config);
-    if (url) {
-      if (url !== config.serverUrl) console.log(`[kiosk] primary down, using ${url}`);
-      activeServerUrl = url;
+    if (serverList(config).length >= 2) {
+      const url = await resolveActiveServer(config);
+      if (url) {
+        if (url !== config.serverUrl) console.log(`[kiosk] primary down, using ${url}`);
+        activeServerUrl = url;
+        return;
+      }
+    }
+  } catch { /* fall through to discovery */ }
+
+  try {
+    const adopted = await adoptDiscoveredServer(config);
+    if (adopted) {
+      console.log(`[kiosk] adopted discovered server ${adopted}`);
+      activeServerUrl = adopted;
+      // currentConfig() is cached; refresh so startPageFor() and the SSE
+      // connection point at the address we just adopted.
+      _config = loadConfig();
     }
   } catch { /* keep the primary; the error page explains the problem */ }
 }
