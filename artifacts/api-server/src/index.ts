@@ -4,6 +4,7 @@ import { db } from "@workspace/db";
 import { sessionsTable, adminsTable } from "@workspace/db/schema";
 import { eq, lt, and } from "drizzle-orm";
 import { loadSettings } from "./lib/settings";
+import { startDiscoveryBeacon } from "./lib/discovery";
 import { hashPassword } from "./middlewares/auth";
 import crypto from "node:crypto";
 
@@ -131,6 +132,24 @@ async function start() {
     logger.error({ err }, "Error listening on port");
     process.exit(1);
   });
+
+  // Advertise this server on the LAN so a kiosk with no working address can
+  // find it without anyone typing an IP. DISCOVERY_DISABLE=1 turns this off.
+  if (process.env.DISCOVERY_DISABLE === "1") {
+    logger.info("LAN discovery disabled by DISCOVERY_DISABLE");
+  } else {
+    const beacon = startDiscoveryBeacon(port);
+    const stopBeacon = () => {
+      if (beacon) beacon.stop();
+    };
+    process.on("exit", stopBeacon);
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.on(signal, () => {
+        stopBeacon();
+        process.exit(0);
+      });
+    }
+  }
 }
 
 start().catch((err) => {
