@@ -12,7 +12,8 @@
     "test": "node --test test/*.test.js",
     "build:student": "node scripts/build-kiosk.js --role kiosk",
     "build:server": "node scripts/build-kiosk.js --role server",
-    "build:librarian": "node scripts/build-kiosk.js --role librarian"
+    "build:librarian": "node scripts/build-kiosk.js --role librarian",
+    "bundle:postgres": "node scripts/bundle-postgres.js"
   },
   "build": {
     "appId": "com.aether.lms.kiosk",
@@ -28,6 +29,18 @@
       {
         "from": "config.default.json",
         "to": "config.default.json"
+      },
+      {
+        "from": "migrations",
+        "to": "migrations"
+      },
+      {
+        "from": "server",
+        "to": "server"
+      },
+      {
+        "from": "postgres",
+        "to": "postgres"
       }
     ],
     "win": {
@@ -57,5 +70,11 @@
     "@electron/get": "^5.1.0",
     "electron": "^35.0.0",
     "electron-builder": "^25.1.8"
+  },
+  "dependencies": {
+    "pg": "^8.11.3"
+  },
+  "optionalDependencies": {
+    "@embedded-postgres/windows-x64": "17.12.0-beta.19"
   }
 }
