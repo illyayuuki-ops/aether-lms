@@ -271,14 +271,14 @@ function main() {
             { from: "postgres", to: "postgres" },
           ])
       );
-      // The npm package duplicates the same binaries inside the asar. Nothing
-      // reads them from there (db-host resolves resources/postgres/bin first),
-      // and excluding them keeps roughly 100 MB out of the installer.
-      cliArgs.push("--config.files=" + JSON.stringify([
-        "src/**/*",
-        "config.default.json",
-        "!node_modules/@embedded-postgres/**",
-      ]));
+      // Note: do NOT pass --config.files here.
+      //
+      // Passing it replaces electron-builder's own file resolution, and the
+      // archive then came out without src/main.js - packaging failed with
+      // "Application entry file src\main.js does not exist". The duplicate
+      // PostgreSQL inside the asar is avoided instead by keeping
+      // @embedded-postgres in devDependencies, which electron-builder does not
+      // pack. See package.json.
     }
 
     // The server installer has to run with no repo and no prerequisites, so
