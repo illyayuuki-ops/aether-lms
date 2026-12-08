@@ -49,3 +49,7 @@ artifacts/kiosk-electron/postgres/
 # Built API + migrations staged into the app by the server build.
 artifacts/kiosk-electron/server/
 artifacts/kiosk-electron/migrations/
+
+# USB staging output, produced by scripts/pack-usb.js
+artifacts/kiosk-electron/usb-out/
+artifacts/kiosk-electron/release/

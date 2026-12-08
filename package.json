@@ -25,7 +25,8 @@
     "db:verify": "powershell -ExecutionPolicy Bypass -File scripts/verify-database.ps1",
     "env:setup": "powershell -ExecutionPolicy Bypass -File scripts/setup-env.ps1",
     "build:installer:student": "pnpm --dir artifacts/kiosk-electron run build:student",
-    "build:installer:server": "pnpm run build:server && pnpm --dir artifacts/kiosk-electron run build:server"
+    "build:installer:server": "pnpm run build:server && pnpm --dir artifacts/kiosk-electron run build:server",
+    "build:usb": "pnpm run build:installer:server && pnpm run build:installer:student && node artifacts/kiosk-electron/scripts/pack-usb.js"
   },
   "private": true,
   "devDependencies": {

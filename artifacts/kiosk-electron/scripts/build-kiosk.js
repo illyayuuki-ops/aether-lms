@@ -259,10 +259,37 @@ function main() {
       cliArgs.push("--config.directories.output=" + args.outDir);
     }
 
+    // Only a server install ships the database, the API and the schema.
+    // electron-builder parses these as JSON when the value starts with "[".
+    if (args.role === "server") {
+      cliArgs.push(
+        "--config.extraResources=" +
+          JSON.stringify([
+            { from: "config.default.json", to: "config.default.json" },
+            { from: "migrations", to: "migrations" },
+            { from: "server", to: "server" },
+            { from: "postgres", to: "postgres" },
+          ])
+      );
+      // The npm package duplicates the same binaries inside the asar. Nothing
+      // reads them from there (db-host resolves resources/postgres/bin first),
+      // and excluding them keeps roughly 100 MB out of the installer.
+      cliArgs.push("--config.files=" + JSON.stringify([
+        "src/**/*",
+        "config.default.json",
+        "!node_modules/@embedded-postgres/**",
+      ]));
+    }
+
     // The server installer has to run with no repo and no prerequisites, so
     // the database engine, the built API, the web UI and the migrations are
     // staged into the app before packaging. The student installer gets none
     // of this - it is a network client with no database.
+    //
+    // The extraResources for these are injected HERE rather than living in
+    // package.json, because package.json is static: anything listed there is
+    // packed into EVERY installer. Listing postgres/ unconditionally is how
+    // the student installer grew to the same size as the server one.
     if (args.role === "server") {
       console.log("  Staging the database and API for a standalone server...");
       for (const script of ["bundle-postgres.js", "stage-server-assets.js"]) {

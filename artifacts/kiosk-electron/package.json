@@ -29,18 +29,6 @@
       {
         "from": "config.default.json",
         "to": "config.default.json"
-      },
-      {
-        "from": "migrations",
-        "to": "migrations"
-      },
-      {
-        "from": "server",
-        "to": "server"
-      },
-      {
-        "from": "postgres",
-        "to": "postgres"
       }
     ],
     "win": {
