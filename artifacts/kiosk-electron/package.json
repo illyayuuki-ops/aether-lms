@@ -57,12 +57,10 @@
   "devDependencies": {
     "@electron/get": "^5.1.0",
     "electron": "^35.0.0",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^25.1.8",
+    "@embedded-postgres/windows-x64": "17.12.0-beta.19"
   },
   "dependencies": {
     "pg": "^8.11.3"
-  },
-  "optionalDependencies": {
-    "@embedded-postgres/windows-x64": "17.12.0-beta.19"
   }
 }
