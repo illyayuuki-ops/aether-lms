@@ -55,6 +55,17 @@ function migrationsDir(options = {}) {
   ]);
 }
 
+// The bundled data export, if the build included one.
+function seedFile(options = {}) {
+  const resources = options.resourcesPath || process.resourcesPath;
+  return firstExisting([
+    resources ? path.join(resources, "seed-data.sql") : null,
+    path.join(__dirname, "..", "seed-data.sql"),
+    // Development: exported at the repository root by export-for-installer.ps1
+    path.join(__dirname, "..", "..", "..", "seed-data.sql"),
+  ]);
+}
+
 function waitForHttp(url, timeoutMs = 60000) {
   return new Promise((resolve) => {
     const deadline = Date.now() + timeoutMs;
@@ -156,6 +167,23 @@ async function startLocalServer(options = {}) {
       return { ok: false, error: `A database migration failed:\n\n${migrated.error}` };
     }
     log(`schema up to date (${migrated.total} migrations)`);
+
+    // First launch on a server installer that carries a data export.
+    const seedPath = seedFile(options);
+    if (seedPath) {
+      const seeded = await dbHost.importSeedFile(client, seedPath, log);
+      if (!seeded.ok) {
+        stopDb();
+        return {
+          ok: false,
+          error:
+            "The bundled data could not be imported:\n\n" +
+            seeded.error +
+            "\n\nNothing was changed; the import is rolled back as a whole.",
+        };
+      }
+      if (seeded.imported) log(`seeded ${seeded.imported} rows from the bundled export`);
+    }
   } finally {
     await client.end().catch(() => {});
   }
@@ -216,4 +244,4 @@ async function startLocalServer(options = {}) {
   };
 }
 
-module.exports = { API_PORT, apiEntryPoint, migrationsDir, waitForHttp, startLocalServer };
+module.exports = { API_PORT, apiEntryPoint, migrationsDir, seedFile, waitForHttp, startLocalServer };

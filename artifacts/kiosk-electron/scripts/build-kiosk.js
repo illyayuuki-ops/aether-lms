@@ -257,6 +257,13 @@ function main() {
       { from: "server", to: "server" },
       { from: "postgres", to: "postgres" },
     ];
+    // An export of the existing library, produced by
+    // scripts/export-for-installer.ps1 and dropped in the repository root,
+    // travels inside the installer and is imported on first launch.
+    const SEED_FILE = path.join(ROOT, "..", "..", "seed-data.sql");
+    if (fs.existsSync(SEED_FILE)) {
+      SERVER_RESOURCES.push({ from: "seed-data.sql", to: "seed-data.sql" });
+    }
     const BASE_RESOURCES = [{ from: "config.default.json", to: "config.default.json" }];
 
     const pkgText = fs.readFileSync(PACKAGE_JSON, "utf8");
@@ -276,6 +283,23 @@ function main() {
     // ever ran, so the reported reason had nothing to do with the real problem.
     if (args.role === "server") {
       console.log("  Staging the database and API for a standalone server...");
+
+      const seedSrc = path.join(ROOT, "..", "..", "seed-data.sql");
+      if (fs.existsSync(seedSrc)) {
+        const rows = fs.readFileSync(seedSrc, "utf8")
+          .split(/\r?\n/).filter((l) => /^INSERT INTO\s/i.test(l.trim())).length;
+        fs.copyFileSync(seedSrc, path.join(ROOT, "seed-data.sql"));
+        console.log(`  seed-data.sql        ${rows} rows will be imported on first launch`);
+        if (rows === 0) {
+          fail(
+            "seed-data.sql contains no INSERT statements, so this build would\n" +
+            "  install an empty library. Re-run scripts/export-for-installer.ps1."
+          );
+        }
+      } else {
+        console.log("  seed-data.sql        none - the installer starts with an empty database");
+      }
+
       for (const script of ["bundle-postgres.js", "stage-server-assets.js"]) {
         const staged = spawnSync(process.execPath, [path.join(__dirname, script)], {
           cwd: ROOT,

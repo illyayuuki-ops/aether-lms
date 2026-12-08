@@ -248,6 +248,68 @@ async function applyMigrations(client, migrationsDir, log) {
   return { ok: true, applied, total: files.length };
 }
 
+// ─── Seed data (first launch only) ─────────────────────────────────────────
+//
+// The server installer can carry an export of an existing library's data. It
+// arrives as ordinary INSERT statements, produced by
+// scripts/export-for-installer.ps1 with --column-inserts, so every value is
+// named and a later schema change cannot shift the columns.
+//
+// Imported exactly once, guarded by a row in aether_migrations, so a restart
+// or a reboot never doubles the students.
+
+const SEED_MARKER = "__seed-data.sql";
+
+async function importSeedFile(client, seedPath, log) {
+  if (!seedPath || !fs.existsSync(seedPath)) {
+    return { ok: true, skipped: "no seed file" };
+  }
+
+  // Already imported? The marker is written in the same transaction as the
+  // data, so a crash mid-import leaves neither.
+  const { rows } = await client.query(
+    "SELECT 1 FROM aether_migrations WHERE filename = $1",
+    [SEED_MARKER]
+  );
+  if (rows.length > 0) {
+    return { ok: true, skipped: "already imported" };
+  }
+
+  const sql = fs.readFileSync(seedPath, "utf8");
+
+  // pg_dump writes \connect and SET statements; the data itself is plain SQL.
+  // Anything outside a statement we recognise is skipped deliberately rather
+  // than executed blind.
+  const statements = sql
+    .split(/\r?\n/)
+    .filter((line) => /^INSERT INTO\s/i.test(line.trim()) || /^INSERT INTO\s/i.test(line));
+
+  if (statements.length === 0) {
+    return { ok: false, error: `${path.basename(seedPath)} contains no INSERT statements` };
+  }
+
+  log(`importing ${statements.length} rows from ${path.basename(seedPath)}`);
+
+  await client.query("BEGIN");
+  try {
+    let done = 0;
+    for (const statement of statements) {
+      await client.query(statement);
+      done++;
+    }
+    await client.query(
+      "INSERT INTO aether_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING",
+      [SEED_MARKER]
+    );
+    await client.query("COMMIT");
+    log(`imported ${done} rows`);
+    return { ok: true, imported: done };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    return { ok: false, error: err.message };
+  }
+}
+
 module.exports = {
   DEFAULT_DB_PORT,
   DB_NAME,
@@ -263,4 +325,6 @@ module.exports = {
   initCluster,
   startCluster,
   applyMigrations,
+  SEED_MARKER,
+  importSeedFile,
 };
