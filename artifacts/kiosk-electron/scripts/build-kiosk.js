@@ -44,10 +44,14 @@ const ROLES = ["server", "server-login", "kiosk", "librarian"];
 // exactly how a "mode": "server" build got committed to main and turned every
 // later student installer into a server install. Throwing lets the restore in
 // finally() run first; the CLI wrapper at the bottom prints and exits.
-function fail(msg) {
+function buildFailure(msg) {
   const err = new Error(msg);
   err.aetherBuildFailure = true;
-  throw err;
+  return err;
+}
+
+function fail(msg) {
+  throw buildFailure(msg);
 }
 
 function parseArgs(argv) {
@@ -255,6 +259,26 @@ function main() {
       cliArgs.push("--config.directories.output=" + args.outDir);
     }
 
+    // The server installer has to run with no repo and no prerequisites, so
+    // the database engine, the built API, the web UI and the migrations are
+    // staged into the app before packaging. The student installer gets none
+    // of this - it is a network client with no database.
+    if (args.role === "server") {
+      console.log("  Staging the database and API for a standalone server...");
+      for (const script of ["bundle-postgres.js", "stage-server-assets.js"]) {
+        const scriptPath = path.join(__dirname, script);
+        const staged = spawnSync(process.execPath, [scriptPath], {
+          cwd: ROOT,
+          stdio: "inherit",
+        });
+        if (staged.status !== 0) {
+          throw buildFailure(
+            `${script} failed. This build would not work on a clean PC, so it was stopped.`
+          );
+        }
+      }
+    }
+
     console.log("  Building installer...");
     const result = spawnSync(process.execPath, cliArgs, {
       cwd: ROOT,
@@ -285,7 +309,12 @@ function main() {
   }
 
   console.log("");
-  console.log(`  Done. Installer is in ${path.join(ROOT, args.outDir || "release")}`);
+  if (args.role === "server") {
+    console.log(`  Done. Standalone server installer is in ${path.join(ROOT, args.outDir || "release")}`);
+    console.log("  It contains PostgreSQL and the API. No Node, no pnpm, no .env.");
+  } else {
+    console.log(`  Done. Installer is in ${path.join(ROOT, args.outDir || "release")}`);
+  }
   console.log("  Copy it to the PC and double-click. No setup screen.");
   console.log("");
 }

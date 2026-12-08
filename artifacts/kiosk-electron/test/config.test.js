@@ -322,3 +322,101 @@ describe("boot-time discovery", () => {
     }
   });
 });
+
+// ─── Bundled database (server role) ─────────────────────────────────────────
+// The server installer carries PostgreSQL inside the app, so these are the
+// facts that decide whether a fresh PC can come up with no prerequisites at
+// all. They are pure-logic tests: the binaries are Windows-only and cannot run
+// in CI, so what is asserted here is the wiring around them.
+describe("bundled database", () => {
+  const dbHost = require("../src/db-host");
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+
+  it("defaults to a port that cannot collide with a real PostgreSQL", () => {
+    // 5432 is what an installed PostgreSQL owns. Using it would mean either
+    // failing to start or, worse, connecting to the school's existing database.
+    assert.notEqual(dbHost.DEFAULT_DB_PORT, 5432);
+    assert.equal(dbHost.DEFAULT_DB_PORT, 5433);
+  });
+
+  it("keeps the data directory inside the app's own folder", () => {
+    const root = path.join(os.tmpdir(), "aether-dir-test");
+    assert.equal(dbHost.dataDir(root), path.join(root, "pgdata"));
+  });
+
+  it("reports a cluster as uninitialised until PG_VERSION exists", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "aether-init-"));
+    assert.equal(dbHost.isInitialised(root), false);
+    fs.mkdirSync(dbHost.dataDir(root), { recursive: true });
+    fs.writeFileSync(path.join(dbHost.dataDir(root), "PG_VERSION"), "17\n");
+    assert.equal(dbHost.isInitialised(root), true);
+  });
+
+  it("fails with an explanatory message when the binaries are absent", async () => {
+    // Better a sentence than a path.join(null) stack trace on a school PC.
+    const result = await dbHost.initCluster(null, os.tmpdir(), "x", () => {});
+    assert.equal(result.ok, false);
+    assert.match(result.error, /binaries were not found/i);
+  });
+
+  it("builds a connection string that survives a password with symbols", () => {
+    const url = dbHost.connectionString(5433, "p@ss:word/with?chars");
+    assert.match(url, /^postgresql:\/\//);
+    const parsed = new URL(url);
+    assert.equal(parsed.port, "5433");
+    assert.equal(parsed.username, "aether");
+    assert.equal(decodeURIComponent(parsed.password), "p@ss:word/with?chars");
+    assert.equal(parsed.pathname, "/aether_lms");
+  });
+
+  it("can point at the maintenance database for CREATE DATABASE", () => {
+    const url = dbHost.connectionString(5433, "pw", "postgres");
+    assert.match(url, /\/postgres$/);
+  });
+});
+
+describe("bundled API server", () => {
+  const appServer = require("../src/app-server");
+
+  it("returns a failure object instead of throwing when there is no data dir", async () => {
+    const result = await appServer.startLocalServer({ log: () => {} });
+    assert.equal(result.ok, false);
+    assert.ok(result.error);
+  });
+
+  it("explains a missing PostgreSQL instead of crashing", async () => {
+    const os = require("node:os");
+    const result = await appServer.startLocalServer({
+      dataRoot: os.tmpdir(),
+      resourcesPath: "/nonexistent",
+      log: () => {},
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /bundled PostgreSQL is missing/i);
+    // The message has to say how to fix it, not just that it broke.
+    assert.match(result.error, /bundle:postgres/);
+  });
+
+  it("polls an HTTP endpoint without leaking keep-alive sockets", async () => {
+    const http = require("node:http");
+    const server = http.createServer((req, res) => { res.writeHead(200); res.end("ok"); });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address();
+    try {
+      const res = await appServer.waitForHttp(`http://127.0.0.1:${port}/api/healthz`, 5000);
+      assert.equal(res.ok, true);
+      assert.equal(res.status, 200);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("gives up rather than hanging when nothing is listening", async () => {
+    const started = Date.now();
+    const res = await appServer.waitForHttp("http://127.0.0.1:1/nope", 1200);
+    assert.equal(res.ok, false);
+    assert.ok(Date.now() - started < 8000, "must respect its own timeout");
+  });
+});

@@ -22,8 +22,11 @@ const {
   probeServer,
   listenForServers,
   startDiscoveryBeacon,
+  appDataDir,
+  APP_DIR_NAME,
 } = require("./config");
 const { openSetupWindow } = require("./setup-window");
+const { startLocalServer } = require("./app-server");
 
 let mainWindow = null;
 let badgeWindow = null;
@@ -59,6 +62,9 @@ try {
 // of main.js can read the current role without re-reading disk.
 let _config = null;
 let discoveryBeacon = null;
+// Set when this app started its own database + API (server role, standalone).
+// Holds { url, stop() } and must be torn down on quit.
+let localServer = null;
 
 function currentConfig() {
   if (!_config) _config = loadConfig();
@@ -73,6 +79,88 @@ function currentRole() {
 // that also serves students locks like a kiosk).
 function roleIsUnlocked() {
   return isUnlockedRole(currentConfig());
+}
+
+// Is this server's API hosted somewhere we did not start? An install created
+// by the old repo-based setup (scripts/start-server.ps1, a scheduled task)
+// already has an API on port 3000. Starting a second one would fail to bind,
+// and starting a second database would risk pointing the app at an empty one.
+//
+// So: if something already answers on 3000, leave it alone. This is what lets
+// an existing school server keep working when it updates the app.
+//
+// config.json can state the answer outright ("externalServer": true) for a PC
+// whose API is managed outside the app. Otherwise the port is probed once, at
+// boot, because that is the only reliable signal.
+const API_PORT_HINT = 3000;
+
+function isExternallyHosted(config) {
+  if (config && typeof config.externalServer === "boolean") return config.externalServer;
+  return probePortSync(API_PORT_HINT);
+}
+
+// Blocking TCP check, 300 ms. Async would be nicer, but this decides whether a
+// database starts, and the boot sequence is simpler if the answer is known
+// before it begins.
+function probePortSync(port) {
+  try {
+    const { execFileSync } = require("node:child_process");
+    const code =
+      "const n=require('node:net');" +
+      `const s=n.connect(${port},'127.0.0.1');` +
+      "s.on('connect',()=>{s.destroy();process.exit(0)});" +
+      "s.on('error',()=>process.exit(1));" +
+      "setTimeout(()=>process.exit(1),300);";
+    execFileSync(process.execPath, ["-e", code], { timeout: 2000, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Starts the bundled PostgreSQL + API and remembers the handle for teardown.
+async function startBundledStack(config) {
+  try {
+    const result = await startLocalServer({
+      dataRoot: path.join(appDataDir(), APP_DIR_NAME),
+      masterAdminUsername: config.masterAdminUsername,
+      masterAdminPassword: config.masterAdminPassword,
+    });
+    if (result.ok) {
+      localServer = result;
+      // The window loads from localhost regardless of what the baked address
+      // says: on a server install the API is right here.
+      _config = { ...currentConfig(), serverUrl: `http://localhost:${result.apiPort}` };
+    }
+    return result;
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err) };
+  }
+}
+
+// A server install that cannot start its own database must say so in a window.
+// Quitting silently, or showing a blank browser error, leaves the librarian
+// with nothing to act on.
+function showFatalStartupError(detail) {
+  const { BrowserWindow } = require("electron");
+  const win = new BrowserWindow({
+    width: 820,
+    height: 620,
+    title: "Aether LMS — server could not start",
+    autoHideMenuBar: true,
+  });
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    body{font-family:Segoe UI,system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:32px;line-height:1.6}
+    h1{font-size:20px;margin:0 0 8px} p{margin:0 0 16px;color:#94a3b8}
+    pre{background:#1e293b;padding:16px;border-radius:10px;white-space:pre-wrap;font-size:13px;
+        color:#fca5a5;border:1px solid #334155}
+    code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#bae6fd}</style></head><body>
+    <h1>This server PC could not start its database</h1>
+    <p>Nothing was changed. Fix the cause below, then close this window and reopen Aether LMS.</p>
+    <pre>${String(detail).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</pre>
+    </body></html>`;
+  win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  if (mainWindow) mainWindow = null;
 }
 
 // A server that also serves students may be locked *during a session* but must
@@ -688,11 +776,32 @@ app.whenReady().then(() => {
     app.setLoginItemSettings({ openAtLogin: false, name: "Aether LMS Kiosk" });
   }
 
-  // Pick a reachable server up front so a dead primary does not flash an error
-  // page before failover has had a chance to run.
-  resolveActiveServerAsync().then(() => {
-    createWindow();
-    connectToServerEvents(currentServerUrl());
+  // A server install carries its own database and API. Start them before the
+  // window loads, otherwise the window asks for /admin from an API that is not
+  // listening yet and shows a load error on a perfectly healthy machine.
+  //
+  // A server that also serves students (server-login) gets the same treatment:
+  // it still owns the database.
+  const bootLocalServer = hostsServer(config) && !isExternallyHosted(config);
+
+  const afterEnvironment = bootLocalServer
+    ? startBundledStack(config).then((result) => {
+        if (!result.ok) {
+          showFatalStartupError(result.error);
+          return false;
+        }
+        return true;
+      })
+    : Promise.resolve(true);
+
+  afterEnvironment.then((ready) => {
+    if (!ready) return;
+    // Pick a reachable server up front so a dead primary does not flash an
+    // error page before failover has had a chance to run.
+    resolveActiveServerAsync().then(() => {
+      createWindow();
+      connectToServerEvents(currentServerUrl());
+    });
   });
 
   globalShortcut.register("Control+R", () => {
@@ -731,6 +840,9 @@ app.on("window-all-closed", () => {
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
   if (discoveryBeacon) { try { discoveryBeacon.stop(); } catch { } }
+  // Kill the API and PostgreSQL this app started. A stray postgres.exe would
+  // hold the data directory open and make the next launch fail to start.
+  if (localServer) { try { localServer.stop(); } catch { } }
 });
 
 const gotLock = app.requestSingleInstanceLock();
