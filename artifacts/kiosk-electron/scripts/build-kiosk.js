@@ -231,12 +231,71 @@ function main() {
   console.log("");
 
   let exitCode = 0;
+  let pkgTextForRestore = null;
   try {
     fs.writeFileSync(
       CONFIG_DEFAULT,
       JSON.stringify(config, null, 2) + "\n",
       "utf8"
     );
+
+    // A server install ships the database, the API and the schema. A student
+    // install ships none of them.
+    //
+    // These are written into package.json for the duration of the build rather
+    // than passed as --config.extraResources=<json>. That flag is NOT parsed as
+    // JSON: there is no JSON.parse anywhere in electron-builder's option
+    // handling, so the value is treated as a literal string and silently
+    // produces nothing. The build then succeeds and the installer quietly has
+    // no database in it - which is exactly what happened once.
+    //
+    // package.json is rewritten here and restored in the same finally block
+    // that restores config.default.json.
+    const SERVER_RESOURCES = [
+      { from: "config.default.json", to: "config.default.json" },
+      { from: "migrations", to: "migrations" },
+      { from: "server", to: "server" },
+      { from: "postgres", to: "postgres" },
+    ];
+    const BASE_RESOURCES = [{ from: "config.default.json", to: "config.default.json" }];
+
+    const pkgText = fs.readFileSync(PACKAGE_JSON, "utf8");
+    pkgTextForRestore = pkgText;
+    const pkgJson = JSON.parse(pkgText);
+    pkgJson.build.extraResources =
+      args.role === "server" ? SERVER_RESOURCES : BASE_RESOURCES;
+    fs.writeFileSync(PACKAGE_JSON, JSON.stringify(pkgJson, null, 2) + "\n", "utf8");
+
+    // A server install has to run with no repo and no prerequisites, so the
+    // database engine, the built API, the web UI and the migrations are staged
+    // into the app before packaging. A student install gets none of this: it is
+    // a network client with no database.
+    //
+    // This runs BEFORE electron-builder is resolved. When it was the other way
+    // round, a missing electron-builder aborted the build before the staging
+    // ever ran, so the reported reason had nothing to do with the real problem.
+    if (args.role === "server") {
+      console.log("  Staging the database and API for a standalone server...");
+      for (const script of ["bundle-postgres.js", "stage-server-assets.js"]) {
+        const staged = spawnSync(process.execPath, [path.join(__dirname, script)], {
+          cwd: ROOT,
+          stdio: "inherit",
+        });
+        if (staged.status !== 0) {
+          fail(
+            script +
+              " failed. This build would not work on a clean PC, so it was stopped."
+          );
+        }
+      }
+    } else {
+      // A stale postgres/ from an earlier server build must not leak into a
+      // student installer. extraResources already excludes it, but leaving the
+      // folder behind invites exactly that mistake.
+      for (const leaked of ["postgres", "server", "migrations"]) {
+        try { fs.rmSync(path.join(ROOT, leaked), { recursive: true, force: true }); } catch { }
+      }
+    }
 
     // Run electron-builder's CLI through node directly, with NO shell.
     //
@@ -259,53 +318,6 @@ function main() {
       cliArgs.push("--config.directories.output=" + args.outDir);
     }
 
-    // Only a server install ships the database, the API and the schema.
-    // electron-builder parses these as JSON when the value starts with "[".
-    if (args.role === "server") {
-      cliArgs.push(
-        "--config.extraResources=" +
-          JSON.stringify([
-            { from: "config.default.json", to: "config.default.json" },
-            { from: "migrations", to: "migrations" },
-            { from: "server", to: "server" },
-            { from: "postgres", to: "postgres" },
-          ])
-      );
-      // Note: do NOT pass --config.files here.
-      //
-      // Passing it replaces electron-builder's own file resolution, and the
-      // archive then came out without src/main.js - packaging failed with
-      // "Application entry file src\main.js does not exist". The duplicate
-      // PostgreSQL inside the asar is avoided instead by keeping
-      // @embedded-postgres in devDependencies, which electron-builder does not
-      // pack. See package.json.
-    }
-
-    // The server installer has to run with no repo and no prerequisites, so
-    // the database engine, the built API, the web UI and the migrations are
-    // staged into the app before packaging. The student installer gets none
-    // of this - it is a network client with no database.
-    //
-    // The extraResources for these are injected HERE rather than living in
-    // package.json, because package.json is static: anything listed there is
-    // packed into EVERY installer. Listing postgres/ unconditionally is how
-    // the student installer grew to the same size as the server one.
-    if (args.role === "server") {
-      console.log("  Staging the database and API for a standalone server...");
-      for (const script of ["bundle-postgres.js", "stage-server-assets.js"]) {
-        const scriptPath = path.join(__dirname, script);
-        const staged = spawnSync(process.execPath, [scriptPath], {
-          cwd: ROOT,
-          stdio: "inherit",
-        });
-        if (staged.status !== 0) {
-          throw buildFailure(
-            `${script} failed. This build would not work on a clean PC, so it was stopped.`
-          );
-        }
-      }
-    }
-
     console.log("  Building installer...");
     const result = spawnSync(process.execPath, cliArgs, {
       cwd: ROOT,
@@ -313,6 +325,11 @@ function main() {
     });
     exitCode = result.status == null ? 1 : result.status;
   } finally {
+    // Put package.json back exactly as it was, before anything else. A build
+    // killed mid-way must not leave a server-shaped package.json behind.
+    if (typeof pkgTextForRestore === "string") {
+      try { fs.writeFileSync(PACKAGE_JSON, pkgTextForRestore, "utf8"); } catch { /* read-only tree */ }
+    }
     // Always restore the tracked default, even if the build threw.
     if (original !== null) {
       fs.writeFileSync(CONFIG_DEFAULT, original, "utf8");
