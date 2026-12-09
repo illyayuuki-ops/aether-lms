@@ -114,7 +114,7 @@ if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Forc
 # --no-privileges: same reason
 # --column-inserts: names every column, so a later migration that adds or
 #                   reorders columns cannot silently shift the data
-$args = @(
+$pgDumpArgs = @(
     "--host=$PgHost", "--port=$PgPort", "--username=$PgUser",
     "--dbname=$Database",
     "--data-only", "--inserts", "--column-inserts",
@@ -125,7 +125,7 @@ $args = @(
     "--file=$outFull"
 )
 
-& $pgDump @args
+& $pgDump @pgDumpArgs
 if ($LASTEXITCODE -ne 0) {
     Write-Fail "pg_dump failed with exit code $LASTEXITCODE"
     exit 1
