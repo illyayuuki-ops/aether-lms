@@ -53,3 +53,7 @@ artifacts/kiosk-electron/migrations/
 # USB staging output, produced by scripts/pack-usb.js
 artifacts/kiosk-electron/usb-out/
 artifacts/kiosk-electron/release/
+
+# Live data exported for baking into the server installer. Contains real
+# student records; must never be committed.
+/seed-data.sql

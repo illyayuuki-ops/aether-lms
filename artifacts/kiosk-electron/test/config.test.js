@@ -420,3 +420,36 @@ describe("bundled API server", () => {
     assert.ok(Date.now() - started < 8000, "must respect its own timeout");
   });
 });
+
+describe("bundled data import", () => {
+  const dbHost = require("../src/db-host");
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+
+  it("skips cleanly when the build carried no export", async () => {
+    const result = await dbHost.importSeedFile({}, null, () => {});
+    assert.equal(result.ok, true);
+    assert.equal(result.skipped, "no seed file");
+  });
+
+  it("refuses a file with no INSERT statements", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aether-seed-"));
+    const file = path.join(dir, "seed-data.sql");
+    fs.writeFileSync(file, "-- pg_dump header only\nSET client_encoding = 'UTF8';\n");
+    // No client is touched, so a bare object is enough to prove the guard.
+    const result = await dbHost.importSeedFile(
+      { query: () => Promise.resolve({ rows: [] }) },
+      file,
+      () => {}
+    );
+    assert.equal(result.ok, false);
+    assert.match(result.error, /no INSERT statements/i);
+  });
+
+  it("uses a marker row so a restart cannot import twice", () => {
+    // The value ends up in aether_migrations; changing it would re-import the
+    // whole library on every launch.
+    assert.equal(dbHost.SEED_MARKER, "__seed-data.sql");
+  });
+});
